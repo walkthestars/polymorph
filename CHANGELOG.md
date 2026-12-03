@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `SECURITY.md` lists 1.1.x as the supported release line (it still named 1.0.x).
+
 ## [1.1.3] — 2026-11-18
 
 ### Changed

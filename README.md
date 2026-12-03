@@ -6,11 +6,13 @@
 
 <h1 align="center">Polymorph</h1>
 
-<p align="center">A Rust-native AI coding agent and headless SWE compiler.<br>
+<p align="center">Write-time verification, rollback, and run ledgers underneath AI coding agents.<br>
 Clean-context reviewer loops, content-addressed hashline edits, role-routed model chains,
 and a 32-server LSP matrix.</p>
 
 <p align="center">
+  <a href="https://shienar.com/traces/">Live traces</a> ·
+  <a href="https://shienar.com">Website</a> ·
   <a href="#install">Install</a> ·
   <a href="#connect-a-harness">MCP</a> ·
   <a href="#cli-reference">CLI</a> ·
@@ -30,7 +32,9 @@ machine-readable ledger.
 
 It is not a chat application. The harness — Claude Code, Codex, Cursor, or any MCP or CLI
 client — holds the conversation and decides what to build. Polymorph holds execution and
-evidence.
+evidence. See [recorded v1.1.3 traces](https://shienar.com/traces/) for live runs catching a
+Rust WAL boundary bug past passing `cargo test`/`clippy`, a Python `float('nan')` replay
+bypass past passing `unittest` plus an LSP veto, and three `edit-stale` hashline blocks.
 
 ## Install
 
