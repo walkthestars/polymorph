@@ -1,7 +1,7 @@
 <p align="center">
+  <a href="https://github.com/walkthestars/polymorph/releases/latest"><img src="https://img.shields.io/github/v/release/walkthestars/polymorph?color=2f6b3a&label=release" alt="Latest release"></a>
   <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/rust-1.88%2B-orange?logo=rust" alt="Rust 1.88+"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPLv3-blue" alt="License: AGPL-3.0-only"></a>
-  <img src="https://img.shields.io/badge/interfaces-CLI%20%C2%B7%20MCP-brightgreen" alt="CLI · MCP">
 </p>
 
 <h1 align="center">Polymorph</h1>
@@ -30,11 +30,11 @@ acceptance criteria and returns a strict JSON verdict; an in-place drive that do
 restores the files it touched by default. With `--events-json`, every round is recorded as a
 machine-readable ledger.
 
-It is not a chat application. The harness — Claude Code, Codex, Cursor, or any MCP or CLI
-client — holds the conversation and decides what to build. Polymorph holds execution and
-evidence. See [recorded v1.1.3 traces](https://shienar.com/traces/) for live runs catching a
-Rust WAL boundary bug past passing `cargo test`/`clippy`, a Python `float('nan')` replay
-bypass past passing `unittest` plus an LSP veto, and three `edit-stale` hashline blocks.
+Claude Code, Codex, Cursor, or any MCP or CLI client keeps the conversation and decides what
+to build; Polymorph runs the edit, verification, rollback, and ledger layer underneath it.
+See [recorded v1.1.3 traces](https://shienar.com/traces/) for live runs catching a Rust WAL
+boundary bug past passing `cargo test`/`clippy`, a Python `float('nan')` replay bypass past
+passing `unittest` plus an LSP veto, and three `edit-stale` hashline blocks.
 
 ## Install
 
@@ -164,31 +164,11 @@ include. See [docs/PROOF.md](docs/PROOF.md).
 
 ## Architecture
 
-```text
-  MCP client (drive tool)  │  CLI (review drive / plan-drive / exec)
-  ─────────────────────────┴──────────────────────────────────────────
-                                   │
-                                   ▼
-                ┌─────────────────────────────────────────────────┐
-                │             Clean-Context Reviewer Loop         │
-                │                                                 │
-                │  1. Fixer turn (act role)                       │
-                │     • hashline edits, atomic writes             │
-                │     • tool Gate, MCP pool, LSP, DAP             │
-                │     • pre-mutation snapshots                    │
-                │                     │                           │
-                │                     ▼                           │
-                │  2. Harness gates                               │
-                │     • --verify-cmd in order                     │
-                │     • LSP diagnostics on mutated files          │
-                │     • peripheral diffs, command ledger          │
-                │                     │                           │
-                │                     ▼                           │
-                │  3. Clean-context reviewer (review role)        │
-                │     • strict JSON verdict, P0–P3 findings       │
-                │     • survival tracker, rollback on non-pass    │
-                └─────────────────────────────────────────────────┘
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/architecture-light.svg">
+  <img alt="Polymorph execution loop: MCP or CLI caller starts a bounded drive; fixer edits with hashline snapshots, verify-cmd and LSP gates check the result, and a clean-context reviewer returns Pass (keep changes, exit 0) or Fail (retry with findings, or byte-for-byte rollback to .polymorph/attempts/ on non-pass), recording every round to --events-json." src="docs/architecture-light.svg" width="880">
+</picture>
 
 ## Configuration
 

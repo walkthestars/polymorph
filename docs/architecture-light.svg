@@ -1,0 +1,146 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="396" viewBox="0 0 920 396" role="img" aria-label="Polymorph bounded execution loop architecture">
+  <style>
+    .sans { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  </style>
+
+  <!-- Outer Canvas -->
+  <rect x="0.5" y="0.5" width="919" height="395" rx="12" fill="#f6f3ee" stroke="#ded7cb" stroke-width="1"/>
+
+  <!-- Top Row: Callers & Contract -->
+  <g class="sans">
+    <!-- MCP client -->
+    <rect x="24" y="18" width="186" height="50" rx="8" fill="#fffdf9" stroke="#d6cec0" stroke-width="1"/>
+    <text x="40" y="39" font-size="13.5" font-weight="600" fill="#1d1b18">MCP client</text>
+    <text x="40" y="56" font-size="11.5" fill="#625c53"><tspan class="mono" font-size="11">drive</tspan> tool over stdio</text>
+
+    <!-- CLI -->
+    <rect x="224" y="18" width="256" height="50" rx="8" fill="#fffdf9" stroke="#d6cec0" stroke-width="1"/>
+    <text x="240" y="39" font-size="13.5" font-weight="600" fill="#1d1b18">CLI</text>
+    <text x="240" y="56" font-size="11" fill="#625c53" class="mono">review drive · plan-drive · exec</text>
+
+    <!-- Bounded contract -->
+    <rect x="496" y="18" width="400" height="50" rx="8" fill="#fffdf9" stroke="#d6cec0" stroke-width="1" stroke-dasharray="4 3"/>
+    <text x="512" y="39" font-size="13.5" font-weight="600" fill="#1d1b18">Bounded contract</text>
+    <text x="512" y="56" font-size="11.5" fill="#625c53">goal · criteria · <tspan class="mono" font-size="11">--verify-cmd</tspan> · artifact scope</text>
+  </g>
+
+  <!-- Bounded Drive Loop Container -->
+  <rect x="24" y="92" width="872" height="202" rx="10" fill="#f0ebe2" stroke="#cfc6b6" stroke-width="1.25" stroke-dasharray="5 4"/>
+  <text x="40" y="111" class="sans" font-size="11" font-weight="700" letter-spacing="1.2" fill="#625c53">BOUNDED DRIVE LOOP</text>
+
+  <!-- Caller Entry Connectors (from MCP center x=117 & CLI center x=352 down to bus y=80, entering Card 1 at x=224) -->
+  <g fill="none" stroke="#7a7267" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 117 68 L 117 80 L 352 80 L 352 68"/>
+    <line x1="224" y1="80" x2="224" y2="117"/>
+    <circle cx="224" cy="80" r="2.5" fill="#7a7267" stroke="none"/>
+  </g>
+  <polygon points="220,116 224,124 228,116" fill="#7a7267"/>
+
+  <!-- Contract Reference Connector into Loop Top -->
+  <line x1="696" y1="68" x2="696" y2="92" stroke="#7a7267" stroke-width="1.25" stroke-dasharray="3 3"/>
+
+  <!-- Card 1: Fixer turn -->
+  <g class="sans">
+    <rect x="40" y="124" width="252" height="124" rx="8" fill="#fffdf9" stroke="#d6cec0" stroke-width="1"/>
+    <circle cx="59" cy="141" r="9.5" fill="#ede7dc" stroke="#d6cec0" stroke-width="1"/>
+    <text x="59" y="145" text-anchor="middle" font-size="11" font-weight="700" fill="#1d1b18">1</text>
+    <text x="76" y="145" font-size="13.5" font-weight="600" fill="#1d1b18">Fixer turn</text>
+    <rect x="242" y="131" width="36" height="20" rx="5" fill="#ede7dc"/>
+    <text x="260" y="145" text-anchor="middle" class="mono" font-size="11" font-weight="600" fill="#4a453d">act</text>
+    <line x1="52" y1="158" x2="280" y2="158" stroke="#e8e1d5" stroke-width="1"/>
+    <circle cx="56" cy="175" r="2" fill="#625c53"/>
+    <text x="65" y="179" font-size="12" fill="#625c53">Hashline edits &amp; atomic writes</text>
+    <circle cx="56" cy="197" r="2" fill="#625c53"/>
+    <text x="65" y="201" font-size="12" fill="#625c53">Tool gate, MCP pool, LSP, DAP</text>
+    <circle cx="56" cy="219" r="2" fill="#625c53"/>
+    <text x="65" y="223" font-size="12" fill="#625c53">Pre-mutation byte snapshot</text>
+  </g>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="292" y1="186" x2="313" y2="186" stroke="#7a7267" stroke-width="1.5"/>
+  <polygon points="312,182 320,186 312,190" fill="#7a7267"/>
+
+  <!-- Card 2: Harness gates -->
+  <g class="sans">
+    <rect x="320" y="124" width="252" height="124" rx="8" fill="#fffdf9" stroke="#d6cec0" stroke-width="1"/>
+    <circle cx="339" cy="141" r="9.5" fill="#ede7dc" stroke="#d6cec0" stroke-width="1"/>
+    <text x="339" y="145" text-anchor="middle" font-size="11" font-weight="700" fill="#1d1b18">2</text>
+    <text x="356" y="145" font-size="13.5" font-weight="600" fill="#1d1b18">Harness gates</text>
+    <rect x="488" y="131" width="70" height="20" rx="5" fill="#ede7dc"/>
+    <text x="523" y="145" text-anchor="middle" class="mono" font-size="10.5" font-weight="600" fill="#4a453d">hard veto</text>
+    <line x1="332" y1="158" x2="560" y2="158" stroke="#e8e1d5" stroke-width="1"/>
+    <circle cx="336" cy="175" r="2" fill="#625c53"/>
+    <text x="345" y="179" font-size="12" fill="#625c53"><tspan class="mono" font-size="11.5">--verify-cmd</tspan> in order</text>
+    <circle cx="336" cy="197" r="2" fill="#625c53"/>
+    <text x="345" y="201" font-size="12" fill="#625c53">LSP error diagnostics (opt-in)</text>
+    <circle cx="336" cy="219" r="2" fill="#625c53"/>
+    <text x="345" y="223" font-size="12" fill="#625c53">Peripheral diffs &amp; cmd ledger</text>
+  </g>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="572" y1="186" x2="593" y2="186" stroke="#7a7267" stroke-width="1.5"/>
+  <polygon points="592,182 600,186 592,190" fill="#7a7267"/>
+
+  <!-- Card 3: Clean-context review -->
+  <g class="sans">
+    <rect x="600" y="124" width="280" height="124" rx="8" fill="#fffdf9" stroke="#d6cec0" stroke-width="1"/>
+    <circle cx="619" cy="141" r="9.5" fill="#ede7dc" stroke="#d6cec0" stroke-width="1"/>
+    <text x="619" y="145" text-anchor="middle" font-size="11" font-weight="700" fill="#1d1b18">3</text>
+    <text x="636" y="145" font-size="13.5" font-weight="600" fill="#1d1b18">Clean-context review</text>
+    <rect x="812" y="131" width="54" height="20" rx="5" fill="#ede7dc"/>
+    <text x="839" y="145" text-anchor="middle" class="mono" font-size="11" font-weight="600" fill="#4a453d">review</text>
+    <line x1="612" y1="158" x2="868" y2="158" stroke="#e8e1d5" stroke-width="1"/>
+    <circle cx="616" cy="175" r="2" fill="#625c53"/>
+    <text x="625" y="179" font-size="12" fill="#625c53">No fixer reasoning trace</text>
+    <circle cx="616" cy="197" r="2" fill="#625c53"/>
+    <text x="625" y="201" font-size="12" fill="#625c53">Strict JSON verdict (P0–P3)</text>
+    <circle cx="616" cy="219" r="2" fill="#625c53"/>
+    <text x="625" y="223" font-size="12" fill="#625c53">Failed gate blocks Pass</text>
+  </g>
+
+  <!-- Retry Loop-Back Path -->
+  <path d="M 672 248 L 672 268 Q 672 274 666 274 L 172 274 Q 166 274 166 268 L 166 255"
+        fill="none" stroke="#8f5b14" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <polygon points="162,256 166,248 170,256" fill="#8f5b14"/>
+  <rect x="296" y="262" width="246" height="23" rx="11.5" fill="#f6eee0" stroke="#d6b888" stroke-width="1"/>
+  <text x="419" y="277.5" text-anchor="middle" class="sans" font-size="11.5" font-weight="600" fill="#8f5b14">Fail + budget left → retry with findings</text>
+
+  <!-- Ledger Output Arrow (from loop container bottom) -->
+  <line x1="226" y1="294" x2="226" y2="315" stroke="#7a7267" stroke-width="1.4" stroke-dasharray="4 3"/>
+  <polygon points="222,314 226,322 230,314" fill="#7a7267"/>
+  <text x="236" y="311" class="sans" font-size="11" fill="#625c53">every round</text>
+
+  <!-- Bottom Left: Run Ledger -->
+  <g class="sans">
+    <rect x="24" y="322" width="412" height="56" rx="8" fill="#fffdf9" stroke="#d6cec0" stroke-width="1"/>
+    <rect x="38" y="332" width="102" height="20" rx="5" fill="#ede7dc"/>
+    <text x="89" y="346" text-anchor="middle" class="mono" font-size="11" font-weight="600" fill="#1d1b18">--events-json</text>
+    <text x="150" y="346" font-size="13.5" font-weight="600" fill="#1d1b18">Run ledger</text>
+    <text x="38" y="366" font-size="11" fill="#625c53">Rounds, diffs, commands, LSP, verdicts · <tspan class="mono" font-size="10.8">polymorph-watch</tspan></text>
+  </g>
+
+  <!-- Outcome Split from Card 3 (x=775, y=248 -> y=308) -->
+  <line x1="775" y1="248" x2="775" y2="308" stroke="#7a7267" stroke-width="1.5"/>
+  <!-- PASS branch left -->
+  <path d="M 775 308 L 551 308 Q 545 308 545 314 L 545 316" fill="none" stroke="#2f6b3a" stroke-width="1.5" stroke-linejoin="round"/>
+  <polygon points="541,314 545,322 549,314" fill="#2f6b3a"/>
+  <!-- NON-PASS branch down -->
+  <line x1="775" y1="308" x2="775" y2="316" stroke="#8a2c1c" stroke-width="1.5"/>
+  <polygon points="771,314 775,322 779,314" fill="#8a2c1c"/>
+  <circle cx="775" cy="308" r="3" fill="#7a7267"/>
+
+  <!-- Bottom Middle: PASS -->
+  <g class="sans">
+    <rect x="450" y="322" width="190" height="56" rx="8" fill="#e7f2e9" stroke="#8cb894" stroke-width="1"/>
+    <text x="466" y="345" font-size="13.5" font-weight="700" fill="#2f6b3a">PASS · exit 0</text>
+    <text x="466" y="365" font-size="11.5" fill="#625c53">Keep verified changes</text>
+  </g>
+
+  <!-- Bottom Right: NON-PASS -->
+  <g class="sans">
+    <rect x="654" y="322" width="242" height="56" rx="8" fill="#f7e8e4" stroke="#c9887b" stroke-width="1"/>
+    <text x="670" y="345" font-size="13.5" font-weight="700" fill="#8a2c1c">NON-PASS · rollback</text>
+    <text x="670" y="365" font-size="11.5" fill="#625c53">Restore bytes · <tspan class="mono" font-size="11">.polymorph/attempts/</tspan></text>
+  </g>
+</svg>
