@@ -7,8 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.4] — 2026-12-15
+
+### Added
+
+- Prebuilt `aarch64-unknown-linux-gnu` release binaries (built natively on `ubuntu-22.04-arm`).
+- Keyless and custom `base_url` provider routing for `ollama::`, `openai::`, and custom `<id>::` OpenAI-compatible endpoints, with self-hosted Ollama examples in `docs/CONFIGURATION.md`.
+
+### Changed
+
+- `reqwest` builds with `default-features = false` and `rustls-tls`, removing the Linux `openssl-sys` and `native-tls` dynamic dependency.
+
 ### Fixed
 
+- `extract_verdict` strips `<think>...</think>` blocks and inspects fenced JSON blocks before brace scanning.
+- Fallback tool-call extraction parses bare and fenced JSON tool calls matching the active tool list when local models omit wrapper tags.
 - `SECURITY.md` lists 1.1.x as the supported release line (it still named 1.0.x).
 
 ## [1.1.3] — 2026-11-18

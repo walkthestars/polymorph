@@ -34,6 +34,24 @@ api_key_envs = ["OPENROUTER_KEY_1", "OPENROUTER_KEY_2"]
 
 - **Credential security**: Key values resolved from `api_key_cmd` or `keys` are injected via `ScopedEnv` for the duration of a single model attempt and are redacted from all `Debug` formatting and `tracing` logs.
 
+### Self-hosted and Ollama
+
+Omit `api_key_env` and `api_key_cmd` for keyless local or VPC endpoints:
+
+```toml
+# Native Ollama (/api/chat)
+[[providers]]
+id = "ollama"
+base_url = "http://localhost:11434"
+models = ["ollama::qwen2.5-coder:32b"]
+
+# OpenAI-compatible gateway (/v1/chat/completions)
+[[providers]]
+id = "ollama-v1"
+base_url = "http://localhost:11434/v1"
+models = ["openai::qwen2.5-coder:32b"]
+```
+
 ---
 
 ## 2. Role Chains, Reasoning Effort & Path Pins (`[roles]`, `[effort]`, `[[pins]]`)

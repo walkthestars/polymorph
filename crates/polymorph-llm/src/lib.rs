@@ -509,10 +509,20 @@ pub async fn drive_stream_collecting_tools(
 /// hit lands before `End`, so partial calls never exist to drop (empty by construction, matching
 /// the cancelled-turn posture).
 pub async fn drive_stream_collecting_tools_with_rules(
+    stream: EventStream,
+    cancel: &CancellationToken,
+    sink: &mut dyn StreamSink,
+    rules: &[rules::CompiledRule],
+) -> Result<CollectedTurn, DriveError> {
+    drive_stream_collecting_tools_inner(stream, cancel, sink, rules, &[]).await
+}
+
+async fn drive_stream_collecting_tools_inner(
     mut stream: EventStream,
     cancel: &CancellationToken,
     sink: &mut dyn StreamSink,
     rules: &[rules::CompiledRule],
+    allowed_tools: &[&str],
 ) -> Result<CollectedTurn, DriveError> {
     use futures::StreamExt;
     use genai::chat::ChatStreamEvent;
@@ -538,7 +548,8 @@ pub async fn drive_stream_collecting_tools_with_rules(
                 };
                 match event {
                     None => {
-                        let tool_calls = extract_fallback_tool_calls(&mut text);
+                        let tool_calls =
+                            extract_fallback_tool_calls_with_allowed(&mut text, allowed_tools);
                         return Ok(CollectedTurn {
                             text,
                             tool_calls,
@@ -581,7 +592,8 @@ pub async fn drive_stream_collecting_tools_with_rules(
                             .map(|content| content.into_tool_calls())
                             .unwrap_or_default();
                         if tool_calls.is_empty() {
-                            tool_calls = extract_fallback_tool_calls(&mut text);
+                            tool_calls =
+                                extract_fallback_tool_calls_with_allowed(&mut text, allowed_tools);
                         }
                         return Ok(CollectedTurn {
                             text,
@@ -602,6 +614,15 @@ pub async fn drive_stream_collecting_tools_with_rules(
 /// `<tool_call>` blocks, or markdown fenced tool invocations) when the provider/proxy
 /// did not parse them into native SSE tool call events.
 pub fn extract_fallback_tool_calls(text: &mut String) -> Vec<genai::chat::ToolCall> {
+    extract_fallback_tool_calls_with_allowed(text, &[])
+}
+
+/// Extract fallback tool calls from text, also accepting bare or fenced JSON payloads whose
+/// names are in `allowed_tools`.
+pub fn extract_fallback_tool_calls_with_allowed(
+    text: &mut String,
+    allowed_tools: &[&str],
+) -> Vec<genai::chat::ToolCall> {
     let mut calls = Vec::new();
     let mut cleaned = text.clone();
 
@@ -716,6 +737,11 @@ pub fn extract_fallback_tool_calls(text: &mut String) -> Vec<genai::chat::ToolCa
         cleaned = re_fence.replace_all(&cleaned, "").to_string();
     }
 
+    // 5. Bare or fenced JSON tool calls matching allowed_tools.
+    if calls.is_empty() && !allowed_tools.is_empty() {
+        extract_allowed_json_tool_calls(&mut cleaned, allowed_tools, &mut calls);
+    }
+
     // Strip remaining tool framing tags if any calls were extracted
     if !calls.is_empty() {
         if let Ok(re_strip) =
@@ -727,6 +753,150 @@ pub fn extract_fallback_tool_calls(text: &mut String) -> Vec<genai::chat::ToolCa
     }
 
     calls
+}
+
+fn parse_allowed_json_tool_call(
+    val: &serde_json::Value,
+    allowed_tools: &[&str],
+) -> Option<genai::chat::ToolCall> {
+    let obj = val.as_object()?;
+    if !obj.keys().all(|k| {
+        matches!(
+            k.as_str(),
+            "name" | "function" | "arguments" | "parameters" | "id" | "type"
+        )
+    }) {
+        return None;
+    }
+    let fn_name = obj
+        .get("name")
+        .or_else(|| obj.get("function"))
+        .and_then(|v| v.as_str())?;
+    if !allowed_tools.contains(&fn_name) {
+        return None;
+    }
+    let raw_args = obj.get("arguments").or_else(|| obj.get("parameters"))?;
+    let fn_arguments = match raw_args {
+        serde_json::Value::Object(_) => raw_args.clone(),
+        serde_json::Value::String(s) => serde_json::from_str::<serde_json::Value>(s).ok()?,
+        _ => return None,
+    };
+    if !fn_arguments.is_object() {
+        return None;
+    }
+    let call_id = obj
+        .get("id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("json_{}", uuid::Uuid::new_v4().simple()));
+    Some(genai::chat::ToolCall {
+        call_id,
+        fn_name: fn_name.to_string(),
+        fn_arguments,
+        thought_signatures: None,
+    })
+}
+
+fn parse_allowed_json_value(
+    val: &serde_json::Value,
+    allowed_tools: &[&str],
+) -> Option<Vec<genai::chat::ToolCall>> {
+    match val {
+        serde_json::Value::Object(_) => {
+            parse_allowed_json_tool_call(val, allowed_tools).map(|tc| vec![tc])
+        }
+        serde_json::Value::Array(items) if !items.is_empty() => items
+            .iter()
+            .map(|item| parse_allowed_json_tool_call(item, allowed_tools))
+            .collect(),
+        _ => None,
+    }
+}
+
+fn parse_fenced_json_tool_calls(
+    body: &str,
+    allowed_tools: &[&str],
+) -> Option<Vec<genai::chat::ToolCall>> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stream = serde_json::Deserializer::from_str(trimmed).into_iter::<serde_json::Value>();
+    let mut out = Vec::new();
+    for item in stream {
+        let val = item.ok()?;
+        let mut parsed = parse_allowed_json_value(&val, allowed_tools)?;
+        out.append(&mut parsed);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn strip_byte_ranges(s: &mut String, ranges: &[(usize, usize)]) {
+    for &(start, end) in ranges.iter().rev() {
+        s.replace_range(start..end, "");
+    }
+}
+
+fn extract_allowed_json_tool_calls(
+    cleaned: &mut String,
+    allowed_tools: &[&str],
+    calls: &mut Vec<genai::chat::ToolCall>,
+) {
+    // Fenced json blocks.
+    let mut fence_ranges = Vec::new();
+    let mut scan = 0usize;
+    while let Some(rel_open) = cleaned[scan..].find("```") {
+        let open = scan + rel_open;
+        let after_ticks = &cleaned[open + 3..];
+        let Some(nl) = after_ticks.find('\n') else {
+            break;
+        };
+        let lang = after_ticks[..nl].trim();
+        let body_start = open + 3 + nl + 1;
+        let Some(rel_close) = cleaned[body_start..].find("```") else {
+            break;
+        };
+        let close = body_start + rel_close;
+        let end = close + 3;
+        if lang.is_empty() || lang.eq_ignore_ascii_case("json") {
+            if let Some(mut parsed) =
+                parse_fenced_json_tool_calls(&cleaned[body_start..close], allowed_tools)
+            {
+                calls.append(&mut parsed);
+                fence_ranges.push((open, end));
+            }
+        }
+        scan = end;
+    }
+    if !fence_ranges.is_empty() {
+        strip_byte_ranges(cleaned, &fence_ranges);
+        return;
+    }
+
+    // Bare top-level JSON objects or arrays.
+    let mut bare_ranges = Vec::new();
+    let mut pos = 0usize;
+    while pos < cleaned.len() {
+        let ch = cleaned[pos..].chars().next().unwrap();
+        if ch == '{' || ch == '[' {
+            let mut stream =
+                serde_json::Deserializer::from_str(&cleaned[pos..]).into_iter::<serde_json::Value>();
+            if let Some(Ok(val)) = stream.next() {
+                if let Some(mut parsed) = parse_allowed_json_value(&val, allowed_tools) {
+                    let end = pos + stream.byte_offset();
+                    calls.append(&mut parsed);
+                    bare_ranges.push((pos, end));
+                    pos = end;
+                    continue;
+                }
+            }
+        }
+        pos += ch.len_utf8();
+    }
+    if !bare_ranges.is_empty() {
+        strip_byte_ranges(cleaned, &bare_ranges);
+    }
 }
 
 fn clean_json_args(raw: &str) -> &str {
@@ -885,6 +1055,43 @@ fn uses_responses_surface(model_name: &str) -> bool {
 /// `OpenCodeGoAdapter::default_endpoint`; provider `base_url` wins when set.
 const GO_DEFAULT_BASE_URL: &str = "https://opencode.ai/zen/go/v1/";
 
+/// Auth data for a provider entry: read the configured key env var when any key source is set,
+/// otherwise use a placeholder token for keyless local endpoints.
+fn provider_auth(
+    entry: &ProviderEntry,
+    default_env: &str,
+    keyless_fallback: &str,
+) -> genai::resolver::AuthData {
+    let has_env = entry
+        .api_key_env
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let has_cmd = entry
+        .api_key_cmd
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if has_env || !entry.api_key_envs.is_empty() || has_cmd {
+        let sink = entry
+            .api_key_env
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| default_env.into());
+        genai::resolver::AuthData::from_env(sink)
+    } else {
+        genai::resolver::AuthData::from_single(keyless_fallback)
+    }
+}
+
+fn ensure_trailing_slash(base_url: &str) -> String {
+    let mut base = base_url.to_string();
+    if !base.ends_with('/') {
+        base.push('/');
+    }
+    base
+}
+
 /// Build the genai spec for a (qualified) model string. Responses-surface
 /// ids become `Target` specs (OpenAIResp adapter + provider endpoint +
 /// sink-env auth, so key injection and the session header ride the same
@@ -899,9 +1106,7 @@ pub fn spec_for_model(model: &str, providers: &[ProviderEntry]) -> genai::ModelS
         if base.is_empty() {
             base = GO_DEFAULT_BASE_URL.into();
         }
-        if !base.ends_with('/') {
-            base.push('/');
-        }
+        base = ensure_trailing_slash(&base);
         let sink = entry
             .and_then(|e| e.api_key_env.clone())
             .unwrap_or_else(|| "OPENCODE_GO_API_KEY".into());
@@ -913,24 +1118,60 @@ pub fn spec_for_model(model: &str, providers: &[ProviderEntry]) -> genai::ModelS
     }
     // OpenAI-compatible gateways: an `openai::` id claimed by a provider entry
     // that sets `base_url` goes to that endpoint on the chat-completions
-    // surface, authenticated from the entry's `api_key_env`. Unclaimed
+    // surface (keyless when the entry configures no key source). Unclaimed
     // `openai::` ids, and claims without a `base_url`, keep the Name path.
     if let Some(bare_openai) = model.strip_prefix("openai::") {
         if let Some(entry) = find_provider_for(providers, model).filter(|e| !e.base_url.is_empty())
         {
-            let mut base = entry.base_url.clone();
-            if !base.ends_with('/') {
-                base.push('/');
-            }
-            let sink = entry
-                .api_key_env
-                .clone()
-                .unwrap_or_else(|| "OPENAI_API_KEY".into());
             return genai::ModelSpec::from_target(genai::ServiceTarget {
-                endpoint: genai::resolver::Endpoint::from_owned(base),
-                auth: genai::resolver::AuthData::from_env(sink),
+                endpoint: genai::resolver::Endpoint::from_owned(ensure_trailing_slash(
+                    &entry.base_url,
+                )),
+                auth: provider_auth(entry, "OPENAI_API_KEY", "ollama"),
                 model: genai::ModelIden::new(genai::adapter::AdapterKind::OpenAI, bare_openai),
             });
+        }
+    }
+    // Ollama routing when a `[[providers]]` entry sets `base_url`: `/v1` uses
+    // OpenAI chat-completions; other URLs use native `/api/chat`.
+    if let Some(bare_ollama) = model.strip_prefix("ollama::") {
+        if let Some(entry) = find_provider_for(providers, model)
+            .or_else(|| providers.iter().find(|p| p.id == "ollama" && p.models.is_empty()))
+            .filter(|e| !e.base_url.is_empty())
+        {
+            let trimmed = entry.base_url.trim_end_matches('/');
+            let (kind, base) = if trimmed.ends_with("/v1") {
+                (genai::adapter::AdapterKind::OpenAI, format!("{trimmed}/"))
+            } else {
+                (genai::adapter::AdapterKind::Ollama, format!("{trimmed}/"))
+            };
+            return genai::ModelSpec::from_target(genai::ServiceTarget {
+                endpoint: genai::resolver::Endpoint::from_owned(base),
+                auth: provider_auth(entry, "OLLAMA_API_KEY", "ollama"),
+                model: genai::ModelIden::new(kind, bare_ollama),
+            });
+        }
+    }
+    // Custom OpenAI-compatible provider namespaces (`<id>::<model>`) not
+    // matching a built-in genai adapter.
+    if let Some((prefix, bare_custom)) = model.split_once("::") {
+        let is_builtin = genai::adapter::AdapterKind::from_lower_str(prefix).is_some()
+            || matches!(
+                prefix,
+                "zai_coding" | "baidu_coding_openai" | "baidu_coding_anthropic"
+            );
+        if !is_builtin {
+            if let Some(entry) = find_provider_for(providers, model)
+                .filter(|e| e.id == prefix && !e.base_url.is_empty())
+            {
+                return genai::ModelSpec::from_target(genai::ServiceTarget {
+                    endpoint: genai::resolver::Endpoint::from_owned(ensure_trailing_slash(
+                        &entry.base_url,
+                    )),
+                    auth: provider_auth(entry, "OPENAI_API_KEY", "ollama"),
+                    model: genai::ModelIden::new(genai::adapter::AdapterKind::OpenAI, bare_custom),
+                });
+            }
         }
     }
     genai::ModelSpec::from(model.to_string())
@@ -1094,6 +1335,14 @@ impl LlmClient {
         sink: &mut dyn StreamSink,
         rules: &[rules::CompiledRule],
     ) -> Result<CollectedTurn, ChatError> {
+        let allowed_tool_names: Vec<String> = tools
+            .iter()
+            .map(|t| match &t.name {
+                genai::chat::ToolName::Custom(n) => n.clone(),
+                genai::chat::ToolName::WebSearch => "web_search".to_string(),
+            })
+            .collect();
+        let allowed_refs: Vec<&str> = allowed_tool_names.iter().map(String::as_str).collect();
         let mut req = genai::chat::ChatRequest::from_system(system).append_messages(messages);
         if !tools.is_empty() {
             req = req.with_tools(tools);
@@ -1115,8 +1364,14 @@ impl LlmClient {
             })
         })?
         .map_err(ChatError::Provider)?;
-        drive_stream_collecting_tools_with_rules(Box::pin(res.stream), cancel, sink, rules)
-            .await
+        drive_stream_collecting_tools_inner(
+            Box::pin(res.stream),
+            cancel,
+            sink,
+            rules,
+            &allowed_refs,
+        )
+        .await
             .map_err(|e| match e {
                 // Upstream failures (either phase) are provider errors, so
                 // the fallback loop can match 429 structurally.
@@ -2650,5 +2905,247 @@ data: [DONE]
         assert_eq!(calls_fence[0].fn_name, "bash");
         assert_eq!(calls_fence[0].fn_arguments["command"], "ls -la");
         assert_eq!(text_fence, "Running tool:\n\nAll set.");
+    }
+
+    #[test]
+    fn spec_for_model_keyless_openai_ollama_and_custom_providers() {
+        let openai_local = vec![polymorph_core::config::ProviderEntry {
+            id: "ollama-v1".into(),
+            base_url: "http://localhost:11434/v1".into(),
+            models: vec!["openai::qwen2.5-coder:7b".into()],
+            ..Default::default()
+        }];
+        match spec_for_model("openai::qwen2.5-coder:7b", &openai_local) {
+            genai::ModelSpec::Target(t) => {
+                assert_eq!(t.endpoint.base_url(), "http://localhost:11434/v1/");
+                assert!(matches!(
+                    t.model.adapter_kind,
+                    genai::adapter::AdapterKind::OpenAI
+                ));
+                assert!(matches!(t.auth, genai::resolver::AuthData::Key(_)));
+                assert_eq!(t.model.model_name.as_str(), "qwen2.5-coder:7b");
+            }
+            other => panic!("expected Target(OpenAI), got {other:?}"),
+        }
+
+        let ollama_native = vec![polymorph_core::config::ProviderEntry {
+            id: "ollama".into(),
+            base_url: "http://10.0.1.5:11434".into(),
+            models: vec!["ollama::qwen2.5-coder:7b".into()],
+            ..Default::default()
+        }];
+        match spec_for_model("ollama::qwen2.5-coder:7b", &ollama_native) {
+            genai::ModelSpec::Target(t) => {
+                assert_eq!(t.endpoint.base_url(), "http://10.0.1.5:11434/");
+                assert!(matches!(
+                    t.model.adapter_kind,
+                    genai::adapter::AdapterKind::Ollama
+                ));
+                assert!(matches!(t.auth, genai::resolver::AuthData::Key(_)));
+                assert_eq!(t.model.model_name.as_str(), "qwen2.5-coder:7b");
+            }
+            other => panic!("expected Target(Ollama), got {other:?}"),
+        }
+
+        let ollama_v1 = vec![polymorph_core::config::ProviderEntry {
+            id: "ollama".into(),
+            base_url: "http://10.0.1.5:11434/v1".into(),
+            models: vec!["ollama::qwen2.5-coder:7b".into()],
+            ..Default::default()
+        }];
+        match spec_for_model("ollama::qwen2.5-coder:7b", &ollama_v1) {
+            genai::ModelSpec::Target(t) => {
+                assert_eq!(t.endpoint.base_url(), "http://10.0.1.5:11434/v1/");
+                assert!(matches!(
+                    t.model.adapter_kind,
+                    genai::adapter::AdapterKind::OpenAI
+                ));
+                assert_eq!(t.model.model_name.as_str(), "qwen2.5-coder:7b");
+            }
+            other => panic!("expected Target(OpenAI) for /v1 ollama url, got {other:?}"),
+        }
+
+        let custom_local = vec![polymorph_core::config::ProviderEntry {
+            id: "local".into(),
+            base_url: "http://localhost:11434/v1".into(),
+            models: vec!["local::qwen2.5-coder:7b".into()],
+            ..Default::default()
+        }];
+        match spec_for_model("local::qwen2.5-coder:7b", &custom_local) {
+            genai::ModelSpec::Target(t) => {
+                assert_eq!(t.endpoint.base_url(), "http://localhost:11434/v1/");
+                assert!(matches!(
+                    t.model.adapter_kind,
+                    genai::adapter::AdapterKind::OpenAI
+                ));
+                assert!(matches!(t.auth, genai::resolver::AuthData::Key(_)));
+                assert_eq!(t.model.model_name.as_str(), "qwen2.5-coder:7b");
+            }
+            other => panic!("expected Target(OpenAI) for custom local provider, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn wiremock_native_ollama_ndjson_folds_thinking_tools_text_and_usage() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let ndjson = concat!(
+            "{\"model\":\"qwen2.5-coder:7b\",\"message\":{\"role\":\"assistant\",\"thinking\":\"checking file\"},\"done\":false}\n",
+            "{\"model\":\"qwen2.5-coder:7b\",\"message\":{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"call_1\",\"function\":{\"name\":\"read\",\"arguments\":{\"path\":\"a\"}}}]},\"done\":false}\n",
+            "{\"model\":\"qwen2.5-coder:7b\",\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"done\":false}\n",
+            "{\"model\":\"qwen2.5-coder:7b\",\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":17,\"eval_count\":9}\n",
+        );
+        Mock::given(method("POST"))
+            .and(path("/api/chat"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/x-ndjson")
+                    .set_body_string(ndjson),
+            )
+            .mount(&server)
+            .await;
+
+        let mut chains = std::collections::BTreeMap::new();
+        chains.insert(
+            "act".to_string(),
+            vec!["ollama::qwen2.5-coder:7b".to_string()],
+        );
+        let router = RoleRouter::new(chains);
+        let providers = vec![polymorph_core::config::ProviderEntry {
+            id: "ollama".into(),
+            base_url: server.uri(),
+            models: vec!["ollama::qwen2.5-coder:7b".into()],
+            ..Default::default()
+        }];
+        let mut state = FallbackState::new(std::time::Duration::ZERO);
+        let client = LlmClient::with_conversation_id("ollama-test");
+        let cancel = CancellationToken::new();
+        let mut sink = String::new();
+        let (turn, served) = client
+            .stream_chat_managed_messages(
+                &router,
+                &providers,
+                &mut state,
+                Role::Act,
+                None,
+                "sys",
+                &[genai::chat::ChatMessage::user("read a")],
+                &[read_tool()],
+                &cancel,
+                &mut sink,
+                &[],
+            )
+            .await
+            .expect("native ollama wiremock must succeed");
+
+        assert_eq!(served, "ollama::qwen2.5-coder:7b");
+        assert_eq!(turn.reasoning_content.as_deref(), Some("checking file"));
+        assert_eq!(turn.text, "ok");
+        assert_eq!(turn.tool_calls.len(), 1);
+        assert_eq!(turn.tool_calls[0].fn_name, "read");
+        assert_eq!(turn.tool_calls[0].fn_arguments["path"], "a");
+        assert_eq!(
+            turn.usage,
+            Some(TokenUsage {
+                prompt: 17,
+                completion: 9
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn wiremock_keyless_openai_compat_ollama_succeeds_without_env_key() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse_tool_split()),
+            )
+            .mount(&server)
+            .await;
+
+        let mut chains = std::collections::BTreeMap::new();
+        chains.insert(
+            "act".to_string(),
+            vec!["openai::qwen2.5-coder:7b".to_string()],
+        );
+        let router = RoleRouter::new(chains);
+        let providers = vec![polymorph_core::config::ProviderEntry {
+            id: "ollama-v1".into(),
+            base_url: format!("{}/v1", server.uri()),
+            api_key_env: None,
+            models: vec!["openai::qwen2.5-coder:7b".into()],
+            ..Default::default()
+        }];
+        let mut state = FallbackState::new(std::time::Duration::ZERO);
+        let client = LlmClient::with_conversation_id("ollama-v1-test");
+        let cancel = CancellationToken::new();
+        let mut sink = String::new();
+        let (turn, served) = client
+            .stream_chat_managed_messages(
+                &router,
+                &providers,
+                &mut state,
+                Role::Act,
+                None,
+                "sys",
+                &[genai::chat::ChatMessage::user("read a")],
+                &[read_tool()],
+                &cancel,
+                &mut sink,
+                &[],
+            )
+            .await
+            .expect("keyless openai-compat wiremock must succeed");
+
+        assert_eq!(served, "openai::qwen2.5-coder:7b");
+        assert_eq!(turn.tool_calls.len(), 1);
+        assert_eq!(turn.tool_calls[0].fn_name, "read");
+        assert_eq!(turn.tool_calls[0].fn_arguments["path"], "a");
+    }
+
+    #[test]
+    fn fallback_extracts_bare_and_fenced_json_only_for_allowed_tools() {
+        let raw_bare = "{\"name\": \"read\", \"arguments\": {\"path\": \"foo.py\"}}";
+        let mut ignored_without_allowlist = raw_bare.to_string();
+        assert!(extract_fallback_tool_calls(&mut ignored_without_allowlist).is_empty());
+        assert_eq!(ignored_without_allowlist, raw_bare);
+
+        let mut disallowed_name = "{\"name\": \"bash\", \"arguments\": {\"cmd\": \"ls\"}}".to_string();
+        assert!(
+            extract_fallback_tool_calls_with_allowed(&mut disallowed_name, &["read", "edit"])
+                .is_empty()
+        );
+
+        let mut allowed_bare = format!("Reading now:\n{raw_bare}\n");
+        let bare_calls =
+            extract_fallback_tool_calls_with_allowed(&mut allowed_bare, &["read", "edit"]);
+        assert_eq!(bare_calls.len(), 1);
+        assert_eq!(bare_calls[0].fn_name, "read");
+        assert_eq!(bare_calls[0].fn_arguments["path"], "foo.py");
+        assert_eq!(allowed_bare, "Reading now:");
+
+        let mut fenced =
+            "Applying patch:\n```json\n{\"name\": \"edit\", \"arguments\": {\"patch\": \"[foo.py#abcd]\"}}\n```\nDone."
+                .to_string();
+        let fenced_calls =
+            extract_fallback_tool_calls_with_allowed(&mut fenced, &["read", "edit"]);
+        assert_eq!(fenced_calls.len(), 1);
+        assert_eq!(fenced_calls[0].fn_name, "edit");
+        assert_eq!(fenced_calls[0].fn_arguments["patch"], "[foo.py#abcd]");
+        assert_eq!(fenced, "Applying patch:\n\nDone.");
+
+        let verdict = "{\"verdict\": \"pass\", \"findings\": [], \"confidence\": 0.9}";
+        let mut verdict_text = verdict.to_string();
+        assert!(
+            extract_fallback_tool_calls_with_allowed(&mut verdict_text, &["read", "edit"])
+                .is_empty()
+        );
+        assert_eq!(verdict_text, verdict);
     }
 }

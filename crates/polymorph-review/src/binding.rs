@@ -1609,30 +1609,73 @@ impl Reviewer for BusReviewer {
     }
 }
 
-/// Verdict text → typed verdict, tolerating a preamble or fences around the JSON object.
+/// Strip complete `<think>...</think>` blocks from model output.
+fn strip_think_blocks(text: &str) -> String {
+    let mut cleaned = text.to_string();
+    while let Some(start) = cleaned.find("<think>") {
+        let after_open = start + "<think>".len();
+        let Some(rel_end) = cleaned[after_open..].find("</think>") else {
+            break;
+        };
+        let end = after_open + rel_end + "</think>".len();
+        cleaned.replace_range(start..end, "");
+    }
+    cleaned
+}
+
+/// Extract markdown fenced code-block bodies (` ```[lang]\n...\n``` `).
+fn extract_fenced_blocks(text: &str) -> Vec<&str> {
+    let mut blocks = Vec::new();
+    let mut rest = text;
+    while let Some(open) = rest.find("```") {
+        let after_ticks = &rest[open + 3..];
+        let Some(nl) = after_ticks.find('\n') else {
+            break;
+        };
+        let body_start = &after_ticks[nl + 1..];
+        let Some(close) = body_start.find("```") else {
+            break;
+        };
+        blocks.push(&body_start[..close]);
+        rest = &body_start[close + 3..];
+    }
+    blocks
+}
+
+/// Verdict text → typed verdict, tolerating `<think>` blocks, preamble, or fences around the JSON object.
 pub(crate) fn extract_verdict(text: &str) -> Result<Verdict, crate::VerdictError> {
-    match parse_verdict(text) {
-        Ok(v) => Ok(v),
-        Err(orig_err) => {
-            // Resilient extraction for real-world LLMs (e.g. OpenCode Go / Muse Spark
-            // emitting leading status banners or markdown code fences ```json... ```):
-            if let (Some(start), Some(end)) = (text.find('{'), text.rfind('}')) {
-                if start < end {
-                    match parse_verdict(&text[start..=end]) {
-                        Ok(v) => {
-                            tracing::info!("extracted valid verdict JSON from reviewer text with preamble/fences");
-                            Ok(v)
-                        }
-                        Err(_) => Err(orig_err),
-                    }
-                } else {
-                    Err(orig_err)
+    let orig_err = match parse_verdict(text) {
+        Ok(v) => return Ok(v),
+        Err(e) => e,
+    };
+
+    let cleaned = strip_think_blocks(text);
+    if let Ok(v) = parse_verdict(cleaned.trim()) {
+        tracing::info!("extracted valid verdict JSON from reviewer text after stripping <think>");
+        return Ok(v);
+    }
+
+    for block in extract_fenced_blocks(&cleaned).into_iter().rev() {
+        if let Ok(v) = parse_verdict(block.trim()) {
+            tracing::info!("extracted valid verdict JSON from fenced reviewer block");
+            return Ok(v);
+        }
+    }
+
+    if let Some(end) = cleaned.rfind('}') {
+        for (pos, ch) in cleaned[..end].char_indices() {
+            if ch == '{' {
+                if let Ok(v) = parse_verdict(&cleaned[pos..=end]) {
+                    tracing::info!(
+                        "extracted valid verdict JSON from reviewer text with preamble/fences"
+                    );
+                    return Ok(v);
                 }
-            } else {
-                Err(orig_err)
             }
         }
     }
+
+    Err(orig_err)
 }
 
 /// Tool preamble prepended to the executor system prompt when tools are on. Runtime text, NOT a
@@ -9423,6 +9466,191 @@ v1
                 "- LSP: not consulted for 1 files commands changed (over the 8-file per-command consult cap): b.rs\n"
             ),
             "{evidence}"
+        );
+    }
+
+    #[test]
+    fn extract_verdict_handles_think_blocks_fences_and_fail_closed_prose() {
+        let with_think = "<think>checking {foo: 1} in fn main()</think>\n{\"verdict\":\"pass\",\"findings\":[],\"confidence\":0.95}";
+        let parsed = extract_verdict(with_think).expect("think-prefixed JSON must parse");
+        assert_eq!(parsed.verdict, polymorph_core::VerdictKind::Pass);
+        assert!(parsed.findings.is_empty());
+
+        let prose_plus_fence = format!(
+            "Checked edge case {{max_frames}} in codec.\n```json\n{}\n```",
+            fail_json()
+        );
+        let parsed_fail =
+            extract_verdict(&prose_plus_fence).expect("fenced JSON after prose braces must parse");
+        assert_eq!(parsed_fail.verdict, polymorph_core::VerdictKind::Fail);
+        assert_eq!(parsed_fail.findings.len(), 1);
+
+        let pure_prose = "Looked at {foo} and {bar}, no JSON object here.";
+        assert!(extract_verdict(pure_prose).is_err());
+    }
+
+    #[tokio::test]
+    async fn wiremock_review_drive_ollama_and_keyless_openai_parse_think_verdicts() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let think_pass = "<think>inspecting {a: 1}</think>\n{\"verdict\":\"pass\",\"findings\":[],\"confidence\":0.92}";
+
+        // 1. Native Ollama /api/chat NDJSON reviewer + fixer loop.
+        let ollama_rev = MockServer::start().await;
+        let ndjson_pass = serde_json::json!({
+            "model": "qwen2.5-coder:7b",
+            "message": {"role": "assistant", "content": think_pass},
+            "done": false,
+        })
+        .to_string()
+            + "\n"
+            + &serde_json::json!({
+                "model": "qwen2.5-coder:7b",
+                "message": {"role": "assistant", "content": ""},
+                "done": true,
+                "done_reason": "stop",
+                "prompt_eval_count": 10,
+                "eval_count": 4,
+            })
+            .to_string()
+            + "\n";
+        Mock::given(method("POST"))
+            .and(path("/api/chat"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/x-ndjson")
+                    .set_body_string(ndjson_pass),
+            )
+            .mount(&ollama_rev)
+            .await;
+
+        let ollama_providers = vec![polymorph_core::config::ProviderEntry {
+            id: "ollama".into(),
+            base_url: ollama_rev.uri(),
+            models: vec!["ollama::qwen2.5-coder:7b".into()],
+            ..Default::default()
+        }];
+        let ollama_spec =
+            polymorph_llm::spec_for_model("ollama::qwen2.5-coder:7b", &ollama_providers);
+
+        let dir_a = tempfile::tempdir().unwrap();
+        let bus_a = Arc::new(Bus::flat());
+        let wd_a = polymorph_delegate::WorkdirSpec::InPlace(dir_a.path().to_path_buf());
+        let rev_a = BusReviewer {
+            bus: bus_a.clone(),
+            runner: Arc::new(ReviewTurnRunner {
+                client: polymorph_llm::LlmClient::with_conversation_id("ollama-rev"),
+                target: LlmTarget::Fixed(ollama_spec.clone()),
+                system: "sys".to_string(),
+                pinned: Default::default(),
+            }),
+            workdir: wd_a.clone(),
+            artifact_path: None,
+        };
+        let fix_a = BusExecutor {
+            bus: bus_a,
+            runner: Arc::new(FixTurnRunner {
+                client: polymorph_llm::LlmClient::with_conversation_id("ollama-fix"),
+                target: LlmTarget::Fixed(ollama_spec),
+                system: "sys".to_string(),
+                pinned: Default::default(),
+            }),
+            workdir: wd_a,
+            tools: Vec::new(),
+            tool_outcomes: Arc::new(std::sync::Mutex::new(Vec::new())),
+            merge: None,
+            artifact_path: None,
+            peripherals: None,
+            artifact_set: None,
+        };
+        let report_a = crate::run_loop(
+            &LoopConfig {
+                max_iterations: 3,
+                surviving_finding_escalation: 3,
+            },
+            "goal",
+            "criteria",
+            "artifact-0",
+            crate::LoopMode::Act,
+            &rev_a,
+            &fix_a,
+        )
+        .await;
+        assert!(
+            matches!(report_a.outcome, crate::Outcome::Passed { rounds: 1, .. }),
+            "expected native Ollama pass on round 1, got {:?}",
+            report_a.outcome
+        );
+
+        // 2. Keyless OpenAI-compat /v1/chat/completions SSE reviewer + fixer loop.
+        let v1_rev = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse_text(think_pass)),
+            )
+            .mount(&v1_rev)
+            .await;
+
+        let v1_providers = vec![polymorph_core::config::ProviderEntry {
+            id: "ollama-v1".into(),
+            base_url: format!("{}/v1", v1_rev.uri()),
+            api_key_env: None,
+            models: vec!["openai::qwen2.5-coder:7b".into()],
+            ..Default::default()
+        }];
+        let v1_spec = polymorph_llm::spec_for_model("openai::qwen2.5-coder:7b", &v1_providers);
+
+        let dir_b = tempfile::tempdir().unwrap();
+        let bus_b = Arc::new(Bus::flat());
+        let wd_b = polymorph_delegate::WorkdirSpec::InPlace(dir_b.path().to_path_buf());
+        let rev_b = BusReviewer {
+            bus: bus_b.clone(),
+            runner: Arc::new(ReviewTurnRunner {
+                client: polymorph_llm::LlmClient::with_conversation_id("v1-rev"),
+                target: LlmTarget::Fixed(v1_spec.clone()),
+                system: "sys".to_string(),
+                pinned: Default::default(),
+            }),
+            workdir: wd_b.clone(),
+            artifact_path: None,
+        };
+        let fix_b = BusExecutor {
+            bus: bus_b,
+            runner: Arc::new(FixTurnRunner {
+                client: polymorph_llm::LlmClient::with_conversation_id("v1-fix"),
+                target: LlmTarget::Fixed(v1_spec),
+                system: "sys".to_string(),
+                pinned: Default::default(),
+            }),
+            workdir: wd_b,
+            tools: Vec::new(),
+            tool_outcomes: Arc::new(std::sync::Mutex::new(Vec::new())),
+            merge: None,
+            artifact_path: None,
+            peripherals: None,
+            artifact_set: None,
+        };
+        let report_b = crate::run_loop(
+            &LoopConfig {
+                max_iterations: 3,
+                surviving_finding_escalation: 3,
+            },
+            "goal",
+            "criteria",
+            "artifact-0",
+            crate::LoopMode::Act,
+            &rev_b,
+            &fix_b,
+        )
+        .await;
+        assert!(
+            matches!(report_b.outcome, crate::Outcome::Passed { rounds: 1, .. }),
+            "expected keyless OpenAI-compat pass on round 1, got {:?}",
+            report_b.outcome
         );
     }
 }
