@@ -2937,7 +2937,11 @@ allow_insecure_http = true
             api_key_cmd: Some(cmd),
             ..Default::default()
         };
-        let err = resolve_api_key_with_timeout(&entry, Duration::from_secs(2)).unwrap_err();
+        #[cfg(windows)]
+        let timeout = Duration::from_secs(8);
+        #[cfg(not(windows))]
+        let timeout = Duration::from_secs(2);
+        let err = resolve_api_key_with_timeout(&entry, timeout).unwrap_err();
         match err {
             ConfigError::KeyResolutionError { detail, .. } => {
                 assert!(
