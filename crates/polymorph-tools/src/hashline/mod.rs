@@ -47,7 +47,8 @@ pub mod parse;
 pub mod store;
 
 pub use apply::{
-    apply_text_to_disk, apply_to_disk, apply_to_strings, ApplyFileResult, DiskReport, FileAction,
+    apply_text_to_disk, apply_text_to_disk_with_protection, apply_to_disk,
+    apply_to_disk_with_protection, apply_to_strings, ApplyFileResult, DiskReport, FileAction,
 };
 pub use parse::{parse, serialize};
 pub use store::{content_hash, SnapshotStore};

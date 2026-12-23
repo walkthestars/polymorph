@@ -6,22 +6,26 @@
 //! * `run` — execute one request; exit 0 only on `proved`.
 //! * `recheck` — re-derive and replay a certificate against its source files.
 //! * `bench` — the curated deterministic corpus.
-//! * `backends` — what the fragment admits, so a caller fails fast.
+//! * `backends` — registered backends, trust tiers, and toolchain availability.
 //!
 //! The model proposer lives here, not in `polymorph-ais`: the primitive's core
 //! stays free of LLM dependencies and can be audited without one.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use clap::Subcommand;
 
-use polymorph_ais::cert::{self, Certificate};
-use polymorph_ais::driver::{self, DriverConfig};
+use polymorph_ais::backend::{BackendRegistry, ProofBackend, SmtLib2Backend};
+use polymorph_ais::cbmc_backend::CbmcBackend;
+use polymorph_ais::cert::{self, CertificateDoc, TrustTier};
+use polymorph_ais::driver::{self, BackendDriverConfig};
 use polymorph_ais::propose::{Feedback, Proposal, ProposalContext, Proposer, ProposerError};
 use polymorph_ais::solver::{Checker, SolverSpec};
 use polymorph_ais::types::{Annotation, Request, Response};
+use polymorph_ais::verus_backend::VerusBackend;
 
 /// `polymorph proof <verb>`.
 #[derive(Debug, Subcommand)]
@@ -83,6 +87,11 @@ pub enum ProofCmd {
         /// not a trust upgrade.
         #[arg(long)]
         differential: Option<String>,
+        /// Allow matching the toolchain version family (`major.minor`) instead
+        /// of byte-exact binary digests. Only accepted when paired with
+        /// `--differential` or a `proof_term_kernel` certificate.
+        #[arg(long)]
+        allow_version_family: bool,
         /// Print the check list as JSON.
         #[arg(long)]
         json: bool,
@@ -93,14 +102,31 @@ pub enum ProofCmd {
         #[arg(long)]
         json: Option<PathBuf>,
     },
-    /// Print the fragment's declared capabilities and limits.
+    /// Print the registered proof backends, trust tiers, and toolchain status.
     Backends,
 }
 
-/// Dispatch one `proof` subcommand.
+/// Dispatch one `proof` subcommand with default trust options and online mode.
+#[allow(dead_code)]
 pub async fn run(
     cmd: ProofCmd,
     overrides: &polymorph_core::config::CliOverrides,
+) -> anyhow::Result<()> {
+    run_with_context(
+        cmd,
+        overrides,
+        &polymorph_core::config::TrustOptions::default(),
+        false,
+    )
+    .await
+}
+
+/// Dispatch one `proof` subcommand with explicit trust and offline settings.
+pub async fn run_with_context(
+    cmd: ProofCmd,
+    overrides: &polymorph_core::config::CliOverrides,
+    trust_opts: &polymorph_core::config::TrustOptions,
+    offline: bool,
 ) -> anyhow::Result<()> {
     match cmd {
         ProofCmd::Run {
@@ -125,6 +151,8 @@ pub async fn run(
                 solver,
                 json,
                 overrides,
+                trust_opts,
+                offline,
             )
             .await
         }
@@ -133,20 +161,77 @@ pub async fn run(
             source,
             digest_only,
             differential,
+            allow_version_family,
             json,
-        } => recheck_one(&cert, &source, digest_only, differential.as_deref(), json),
+        } => recheck_one(
+            &cert,
+            &source,
+            digest_only,
+            differential.as_deref(),
+            allow_version_family,
+            json,
+        ),
         ProofCmd::Bench { json } => run_bench(json.as_deref()).await,
         ProofCmd::Backends => {
-            let caps = polymorph_ais::backend::Capabilities;
-            println!("backend      {}", caps.name());
-            println!("languages    {}", caps.languages().join(", "));
+            print_backends();
+            Ok(())
+        }
+    }
+}
+
+fn print_backends() {
+    let caps = polymorph_ais::backend::Capabilities;
+    for (i, desc) in BackendRegistry::all().iter().enumerate() {
+        if i > 0 {
+            println!();
+        }
+        println!("backend      {}", desc.id);
+        println!("languages    {}", desc.languages.join(", "));
+        println!("trust_tier   {}", trust_tier_label(desc.trust_tier));
+        println!("mechanism    {}", mechanism_label(desc.mechanism));
+        println!("toolchain    {}", backend_status(desc.id));
+        if desc.id == "smtlib2" {
             println!("limits");
             for l in caps.limits() {
                 println!("  - {l}");
             }
-            println!("solver       {}", solver_description());
-            Ok(())
         }
+    }
+}
+
+fn trust_tier_label(tier: TrustTier) -> &'static str {
+    match tier {
+        TrustTier::FormalDeductive => "formal_deductive",
+        TrustTier::BoundedBmc => "bounded_bmc",
+        TrustTier::Modelled => "modelled",
+    }
+}
+
+fn mechanism_label(mech: polymorph_ais::cert::DeductiveMechanism) -> &'static str {
+    use polymorph_ais::cert::DeductiveMechanism;
+    match mech {
+        DeductiveMechanism::SmtVerdict => "smt_verdict",
+        DeductiveMechanism::NativeDeductive => "native_deductive",
+        DeductiveMechanism::BoundedUnwind => "bounded_unwind",
+        DeductiveMechanism::ProofTermKernel => "proof_term_kernel",
+    }
+}
+
+fn backend_status(id: &str) -> String {
+    match id {
+        "smtlib2" => solver_description(),
+        "verus" => match VerusBackend::resolve() {
+            Ok(b) => {
+                let pin = b.toolchain_pin();
+                format!("{} ({})", pin.version, pin.primary_binary_digest)
+            }
+            Err(e) => format!("unresolved: {e}"),
+        },
+        "cbmc" => match CbmcBackend::resolve() {
+            Ok(b) => format!("{} ({})", b.version(), b.binary_digest()),
+            Err(e) => format!("unresolved: {e}"),
+        },
+        other => format!("unknown backend {other:?}"),
     }
 }
 
@@ -157,7 +242,11 @@ fn wants_model(use_model: bool, model: Option<&str>) -> bool {
 }
 
 fn solver_description() -> String {
-    match Checker::resolve(default_solver()) {
+    let spec = match default_solver() {
+        Ok(s) => s,
+        Err(e) => return format!("invalid: {e}"),
+    };
+    match Checker::resolve(spec) {
         Ok(c) => format!(
             "{} ({}) digest {}",
             c.version,
@@ -168,13 +257,60 @@ fn solver_description() -> String {
     }
 }
 
-fn default_solver() -> SolverSpec {
-    let timeout = std::time::Duration::from_secs(30);
-    match std::env::var("POLYMORPH_AIS_SOLVER") {
-        Ok(line) if !line.trim().is_empty() => SolverSpec::from_command_line(&line, timeout)
-            .unwrap_or_else(|_| SolverSpec::z3(timeout)),
-        _ => SolverSpec::z3(timeout),
+#[cfg(test)]
+fn parse_solver_env(raw: Option<&str>, timeout: Duration) -> anyhow::Result<SolverSpec> {
+    Ok(parse_solver_override(raw, timeout)?.unwrap_or_else(|| SolverSpec::z3(timeout)))
+}
+
+fn parse_solver_override(
+    raw: Option<&str>,
+    timeout: Duration,
+) -> anyhow::Result<Option<SolverSpec>> {
+    match raw {
+        Some(line) if !line.trim().is_empty() => SolverSpec::from_command_line(line, timeout)
+            .map(Some)
+            .map_err(|e| anyhow::anyhow!("invalid POLYMORPH_AIS_SOLVER: {e}")),
+        _ => Ok(None),
     }
+}
+
+pub(crate) fn solver_override_from_env(timeout: Duration) -> anyhow::Result<Option<SolverSpec>> {
+    let raw = match std::env::var("POLYMORPH_AIS_SOLVER") {
+        Ok(v) => Some(v),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(e) => anyhow::bail!("POLYMORPH_AIS_SOLVER is not valid UTF-8: {e}"),
+    };
+    parse_solver_override(raw.as_deref(), timeout)
+}
+
+fn default_solver_with_timeout(timeout: Duration) -> anyhow::Result<SolverSpec> {
+    Ok(solver_override_from_env(timeout)?.unwrap_or_else(|| SolverSpec::z3(timeout)))
+}
+
+fn default_solver() -> anyhow::Result<SolverSpec> {
+    default_solver_with_timeout(Duration::from_secs(30))
+}
+
+fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if parent != Path::new(".") {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| anyhow::anyhow!("cannot create parent dir {}: {e}", parent.display()))?;
+    }
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|e| anyhow::anyhow!("cannot create temp file in {}: {e}", parent.display()))?;
+    tmp.write_all(bytes)
+        .map_err(|e| anyhow::anyhow!("cannot write temp file for {}: {e}", path.display()))?;
+    tmp.as_file()
+        .sync_all()
+        .map_err(|e| anyhow::anyhow!("cannot sync temp file for {}: {e}", path.display()))?;
+    tmp.persist(path)
+        .map_err(|e| anyhow::anyhow!("cannot persist {}: {}", path.display(), e.error))?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -188,6 +324,8 @@ async fn run_one(
     solver: Option<String>,
     json: bool,
     overrides: &polymorph_core::config::CliOverrides,
+    trust_opts: &polymorph_core::config::TrustOptions,
+    offline: bool,
 ) -> anyhow::Result<()> {
     let text = read_request(request_path)?;
     let mut request: Request = serde_json::from_str(&text)
@@ -197,42 +335,52 @@ async fn run_one(
     }
     request.validate().map_err(|e| anyhow::anyhow!("{e}"))?;
 
-    // `--solver` wins; otherwise the same variable `recheck` reads, so a
-    // certificate is re-checked under the solver that produced it.
-    let solver = solver.or_else(|| {
-        std::env::var("POLYMORPH_AIS_SOLVER")
-            .ok()
-            .filter(|line| !line.trim().is_empty())
-    });
-    let spec = match solver {
-        Some(line) => SolverSpec::from_command_line(
-            &line,
-            std::time::Duration::from_secs(request.budget.solver_timeout_s.max(1)),
-        )
-        .map_err(|e| anyhow::anyhow!("{e}"))?,
-        None => SolverSpec::z3(std::time::Duration::from_secs(
-            request.budget.solver_timeout_s.max(1),
-        )),
-    };
-    let checker = Checker::resolve(spec).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let desc = BackendRegistry::resolve(&request.source.language, &request.backend.name)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let timeout = Duration::from_secs(request.budget.solver_timeout_s.max(1));
 
-    let mut cfg = DriverConfig::deterministic(checker);
+    let mut cfg = BackendDriverConfig::deterministic();
     cfg.bmc_depth = bmc_depth.clamp(1, 32);
-    if use_model {
-        match build_llm_proposer(model, overrides).await {
-            Ok(p) => cfg.proposer = Some(p),
-            Err(e) => eprintln!("note: running deterministically ({e})"),
-        }
-    }
 
-    let out = driver::run(request.clone(), cfg).await;
+    let backend: Arc<dyn ProofBackend> = match desc.id {
+        "smtlib2" => {
+            // `--solver` wins; otherwise the same variable `recheck` reads, so a
+            // certificate is re-checked under the solver that produced it.
+            let spec = match solver {
+                Some(line) => SolverSpec::from_command_line(&line, timeout)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?,
+                None => default_solver_with_timeout(timeout)?,
+            };
+            let checker = Checker::resolve(spec).map_err(|e| anyhow::anyhow!("{e}"))?;
+            if use_model {
+                match build_llm_proposer(model, overrides, trust_opts, offline).await? {
+                    ProposerBuildResult::Ready(p) => cfg.proposer = Some(p),
+                    ProposerBuildResult::NoProviders => {
+                        eprintln!("note: running deterministically (no providers configured)");
+                    }
+                }
+            }
+            Arc::new(SmtLib2Backend::new(checker))
+        }
+        "verus" => Arc::new(VerusBackend::resolve().map_err(|e| anyhow::anyhow!("{e}"))?),
+        "cbmc" => Arc::new(CbmcBackend::resolve().map_err(|e| anyhow::anyhow!("{e}"))?),
+        other => anyhow::bail!("backend {other:?} is not wired into `proof run`"),
+    };
+
+    let out = driver::run_with_backend(request.clone(), backend, cfg).await;
     let response = &out.response;
     if let Some(path) = events_json {
-        write_events(path, &request, response, out.certificate.as_ref())?;
+        write_events(
+            path,
+            &request,
+            response,
+            out.certificate_doc.as_ref(),
+            desc.trust_tier,
+        )?;
     }
     if let Some(path) = cert_out {
-        if let Some(c) = &out.certificate {
-            std::fs::write(path, serde_json::to_vec_pretty(c)?)?;
+        if let Some(doc) = &out.certificate_doc {
+            write_bytes_atomic(path, &serde_json::to_vec_pretty(doc)?)?;
             eprintln!("certificate written to {}", path.display());
         } else {
             eprintln!(
@@ -355,8 +503,10 @@ fn write_events(
     path: &Path,
     request: &Request,
     response: &Response,
-    certificate: Option<&Certificate>,
+    certificate: Option<&CertificateDoc>,
+    trust_tier: TrustTier,
 ) -> anyhow::Result<()> {
+    let effective_tier = certificate.map(|c| c.trust_tier()).unwrap_or(trust_tier);
     let mut events = Vec::new();
     for r in &response.rounds {
         events.push(serde_json::json!({
@@ -379,8 +529,10 @@ fn write_events(
         "inferred": response.inferred,
         "class": response.failure.as_ref().map(|f| f.class.as_str()),
         "needs_human": response.failure.as_ref().map(|f| f.needs_human).unwrap_or(false),
-        "certificate_digest": certificate.map(|c| c.digest.clone()),
-        "certificate_format": certificate.map(|c| c.format.clone()),
+        "certificate_digest": certificate.map(|c| c.digest().to_string()),
+        "certificate_format": certificate.map(|c| c.format().to_string()),
+        "trust_tier": trust_tier_label(effective_tier),
+        "backend": response.provenance.backend,
         "counterexamples": response.counterexamples.iter().map(|c| serde_json::json!({
             "obligation": c.obligation,
             "class": c.class.as_str(),
@@ -397,8 +549,41 @@ fn write_events(
         "property": request.property,
         "source_digest": response.provenance.source_digest,
     }));
-    std::fs::write(path, serde_json::to_vec_pretty(&events)?)
-        .map_err(|e| anyhow::anyhow!("cannot write {}: {e}", path.display()))
+    write_bytes_atomic(path, &serde_json::to_vec_pretty(&events)?)
+}
+
+/// Enforce version-family guard: `--allow-version-family` is permitted only when paired
+/// with `--differential` or a `proof_term_kernel` certificate artifact.
+fn validate_version_family(
+    doc: &CertificateDoc,
+    allow_version_family: bool,
+    has_differential: bool,
+) -> anyhow::Result<()> {
+    if !allow_version_family {
+        return Ok(());
+    }
+    match doc {
+        CertificateDoc::V1(_) => {
+            if !has_differential {
+                anyhow::bail!(
+                    "--allow-version-family on ais-cert-v1 requires --differential replay"
+                );
+            }
+            Ok(())
+        }
+        CertificateDoc::V2(cert_v2) => {
+            if !has_differential
+                && cert_v2.body.mechanism
+                    != polymorph_ais::cert::DeductiveMechanism::ProofTermKernel
+            {
+                anyhow::bail!(
+                    "--allow-version-family requires --differential or a proof_term_kernel certificate (got {:?})",
+                    cert_v2.body.mechanism
+                );
+            }
+            Ok(())
+        }
+    }
 }
 
 fn recheck_one(
@@ -406,48 +591,111 @@ fn recheck_one(
     sources: &[PathBuf],
     digest_only: bool,
     differential: Option<&str>,
+    allow_version_family: bool,
     json: bool,
 ) -> anyhow::Result<()> {
     let text = std::fs::read_to_string(cert_path)
         .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", cert_path.display()))?;
-    let certificate: Certificate =
+    let doc: CertificateDoc =
         serde_json::from_str(&text).map_err(|e| anyhow::anyhow!("not a certificate: {e}"))?;
+    validate_version_family(&doc, allow_version_family, differential.is_some())?;
     // One `(path, bytes)` pair per `--source`, in the supplied order; the
     // re-check matches them to the certificate's per-file pins.
-    let pairs: Option<Vec<(String, Vec<u8>)>> = if sources.is_empty() {
-        None
-    } else {
-        let mut files = Vec::new();
-        for p in sources {
-            let bytes = std::fs::read(p)
-                .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", p.display()))?;
-            files.push((p.display().to_string(), bytes));
-        }
-        Some(files)
-    };
-    let checker = Checker::resolve(default_solver()).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let mut pairs_vec: Vec<(String, Vec<u8>)> = Vec::with_capacity(sources.len());
+    for p in sources {
+        let bytes =
+            std::fs::read(p).map_err(|e| anyhow::anyhow!("cannot read {}: {e}", p.display()))?;
+        pairs_vec.push((p.display().to_string(), bytes));
+    }
     let mode = if digest_only {
         cert::RecheckMode::DigestOnly
     } else {
         cert::RecheckMode::Full
     };
-    let mut outcome = cert::recheck_sources(&certificate, pairs.as_deref(), &checker, mode);
-    if let Some(line) = differential {
-        let timeout = std::time::Duration::from_secs(certificate.body.solver_timeout_s.max(1));
-        let spec =
-            SolverSpec::from_command_line(line, timeout).map_err(|e| anyhow::anyhow!("{e}"))?;
-        let second = Checker::resolve(spec).map_err(|e| anyhow::anyhow!("{e}"))?;
-        outcome.push_check(cert::differential(&certificate, &second));
-    }
+
+    let (outcome, backend_summary) = match &doc {
+        CertificateDoc::V1(certificate) => {
+            let checker =
+                Checker::resolve(default_solver()?).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let pairs_opt = if pairs_vec.is_empty() {
+                None
+            } else {
+                Some(pairs_vec.as_slice())
+            };
+            let mut outcome = cert::recheck_sources(certificate, pairs_opt, &checker, mode);
+            if let Some(line) = differential {
+                let timeout = Duration::from_secs(certificate.body.solver_timeout_s.max(1));
+                let spec = SolverSpec::from_command_line(line, timeout)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                let second = Checker::resolve(spec).map_err(|e| anyhow::anyhow!("{e}"))?;
+                outcome.push_check(cert::differential(certificate, &second));
+            }
+            let summary = format!("{} ({})", checker.version, checker.binary_digest);
+            (outcome, summary)
+        }
+        CertificateDoc::V2(cert_v2) => {
+            if differential.is_some() {
+                let backend_name = cert_v2.body.toolchain.name.as_str();
+                if backend_name != "smtlib2" {
+                    anyhow::bail!(
+                        "--differential is only supported for smtlib2 v1 certificates, not v2 {:?}",
+                        cert_v2.body.toolchain.name
+                    );
+                }
+                anyhow::bail!(
+                    "--differential is only supported for smtlib2 v1 certificates (v2 smtlib2 re-check does not support differential replay)"
+                );
+            }
+            let opts = cert::RecheckOptions {
+                allow_version_family,
+                differential: differential.is_some(),
+            };
+            let backend_name = cert_v2.body.toolchain.name.as_str();
+            match backend_name {
+                "verus" => {
+                    let backend = VerusBackend::resolve().map_err(|e| anyhow::anyhow!("{e}"))?;
+                    let pin = backend.toolchain_pin();
+                    let outcome = backend.recheck_with_options(&doc, &pairs_vec, mode, opts);
+                    let summary = format!(
+                        "{} {} ({})",
+                        pin.name, pin.version, pin.primary_binary_digest
+                    );
+                    (outcome, summary)
+                }
+                "cbmc" => {
+                    let backend = CbmcBackend::resolve().map_err(|e| anyhow::anyhow!("{e}"))?;
+                    let pin = backend.toolchain_pin();
+                    let outcome = backend.recheck_with_options(&doc, &pairs_vec, mode, opts);
+                    let summary = format!(
+                        "{} {} ({})",
+                        pin.name, pin.version, pin.primary_binary_digest
+                    );
+                    (outcome, summary)
+                }
+                "smtlib2" => {
+                    let checker =
+                        Checker::resolve(default_solver()?).map_err(|e| anyhow::anyhow!("{e}"))?;
+                    let backend = SmtLib2Backend::new(checker);
+                    let pin = backend.toolchain_pin();
+                    let outcome = backend.recheck(&doc, &pairs_vec, mode);
+                    let summary = format!(
+                        "{} {} ({})",
+                        pin.name, pin.version, pin.primary_binary_digest
+                    );
+                    (outcome, summary)
+                }
+                other => anyhow::bail!("unsupported certificate backend {other:?}"),
+            }
+        }
+    };
+
     if json {
         println!("{}", serde_json::to_string_pretty(&outcome)?);
     } else {
         println!("recheck      {}", outcome.verdict);
-        println!("certificate  {}", certificate.digest);
-        println!(
-            "backend      {} ({})",
-            checker.version, checker.binary_digest
-        );
+        println!("certificate  {}", doc.digest());
+        println!("trust_tier   {}", trust_tier_label(doc.trust_tier()));
+        println!("backend      {backend_summary}");
         for c in &outcome.checks {
             println!(
                 "  {} {} — {}",
@@ -520,6 +768,7 @@ pub struct LlmProposer {
     propose_role: polymorph_core::Role,
     refine_role: polymorph_core::Role,
     label: String,
+    offline: bool,
 }
 
 #[async_trait]
@@ -548,7 +797,13 @@ impl LlmProposer {
         role: polymorph_core::Role,
         brief: String,
     ) -> Result<Proposal, ProposerError> {
-        let client = polymorph_llm::LlmClient::with_fresh_conversation();
+        let client = if self.offline {
+            polymorph_llm::LlmClient::with_fresh_conversation()
+                .with_offline_egress()
+                .map_err(|e| ProposerError::Transport(e.to_string()))?
+        } else {
+            polymorph_llm::LlmClient::with_fresh_conversation()
+        };
         let cancel = tokio_util::sync::CancellationToken::new();
         let mut sink = String::new();
         let mut state = self.state.lock().await;
@@ -731,14 +986,46 @@ pub fn parse_annotations(text: &str) -> Result<Vec<Annotation>, ProposerError> {
     Ok(out)
 }
 
+enum ProposerBuildResult {
+    Ready(Arc<dyn Proposer>),
+    NoProviders,
+}
+
 async fn build_llm_proposer(
     model: Option<String>,
     overrides: &polymorph_core::config::CliOverrides,
-) -> anyhow::Result<Arc<dyn Proposer>> {
-    let (user_path, project_path) = polymorph_core::config::default_paths();
-    let cfg = polymorph_core::config::load_with_cli(&user_path, &project_path, overrides)?;
+    trust_opts: &polymorph_core::config::TrustOptions,
+    offline: bool,
+) -> anyhow::Result<ProposerBuildResult> {
+    let paths = polymorph_core::config::ConfigPaths::default_for_cwd();
+    build_llm_proposer_with_paths(&paths, model, overrides, trust_opts, offline).await
+}
+
+async fn build_llm_proposer_with_paths(
+    paths: &polymorph_core::config::ConfigPaths,
+    model: Option<String>,
+    overrides: &polymorph_core::config::CliOverrides,
+    trust_opts: &polymorph_core::config::TrustOptions,
+    offline: bool,
+) -> anyhow::Result<ProposerBuildResult> {
+    let (loaded, effective_offline) =
+        crate::load_config_layered(paths, overrides, trust_opts, offline)?;
+    let cfg = loaded.config;
     if cfg.providers.is_empty() {
-        anyhow::bail!("no providers configured");
+        return Ok(ProposerBuildResult::NoProviders);
+    }
+    if effective_offline {
+        for p in &cfg.providers {
+            if p.base_url.trim().is_empty() {
+                anyhow::bail!(
+                    "offline mode denies provider {:?} without an explicit loopback base_url",
+                    p.id
+                );
+            }
+            polymorph_llm::validate_offline_url(&p.base_url).map_err(|reason| {
+                anyhow::anyhow!("provider {:?} rejected in offline mode: {reason}", p.id)
+            })?;
+        }
     }
     let router = match &model {
         Some(m) => {
@@ -757,14 +1044,15 @@ async fn build_llm_proposer(
             .cloned()
             .unwrap_or_else(|| "unknown".into())
     );
-    Ok(Arc::new(LlmProposer {
+    Ok(ProposerBuildResult::Ready(Arc::new(LlmProposer {
         router,
         providers: cfg.providers.clone(),
         state: tokio::sync::Mutex::new(polymorph_llm::FallbackState::default()),
         propose_role: polymorph_core::Role::Plan,
         refine_role: polymorph_core::Role::Review,
         label,
-    }))
+        offline: effective_offline,
+    })))
 }
 
 #[cfg(test)]
@@ -806,6 +1094,157 @@ mod tests {
         // Asking for both is a usage error, not a silent choice.
         assert!(parse_run(&["--deterministic", "--use-model"]).is_err());
         assert!(parse_run(&["--deterministic", "--model", "m"]).is_err());
+    }
+
+    #[test]
+    fn malformed_solver_env_fails_loudly() {
+        let timeout = Duration::from_secs(10);
+        // Unset or blank falls back to default z3.
+        assert_eq!(parse_solver_env(None, timeout).unwrap().command[0], "z3");
+        assert_eq!(
+            parse_solver_env(Some("   "), timeout).unwrap().command[0],
+            "z3"
+        );
+        // Missing `{input}` placeholder must error loudly instead of falling back.
+        let err = parse_solver_env(Some("cvc5 --lang smt2"), timeout).unwrap_err();
+        assert!(
+            err.to_string().contains("POLYMORPH_AIS_SOLVER"),
+            "unexpected error: {err}"
+        );
+        // Unclosed quote must error loudly instead of falling back.
+        let err = parse_solver_env(Some("\"unclosed {input}"), timeout).unwrap_err();
+        assert!(
+            err.to_string().contains("POLYMORPH_AIS_SOLVER"),
+            "unexpected error: {err}"
+        );
+        // Valid custom command line succeeds.
+        let ok = parse_solver_env(Some("cvc5 --lang smt2 {input}"), timeout).unwrap();
+        assert_eq!(ok.command, vec!["cvc5", "--lang", "smt2", "{input}"]);
+        // Empty command strings fail loudly via from_command_line and quoted empty override.
+        assert!(SolverSpec::from_command_line("", timeout).is_err());
+        let err = parse_solver_env(Some("\"\""), timeout).unwrap_err();
+        assert!(
+            err.to_string().contains("POLYMORPH_AIS_SOLVER"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn registered_backends_include_smtlib2_verus_and_cbmc() {
+        let ids: Vec<&str> = BackendRegistry::all().iter().map(|d| d.id).collect();
+        assert!(ids.contains(&"smtlib2"));
+        assert!(ids.contains(&"verus"));
+        assert!(ids.contains(&"cbmc"));
+    }
+
+    fn make_dummy_v1_doc() -> CertificateDoc {
+        let cert = cert::Certificate::build(
+            polymorph_ais::types::Property::default(),
+            "f".into(),
+            1,
+            5,
+            "sha256:00".into(),
+            Vec::new(),
+            Vec::new(),
+            cert::BackendPin {
+                name: "smtlib2".into(),
+                version: "z3".into(),
+                binary_digest: "sha256:11".into(),
+                command: vec!["z3".into(), "{input}".into()],
+            },
+            &[],
+            &std::collections::BTreeMap::new(),
+            "",
+            "polymorph proof recheck --cert c.json",
+        )
+        .unwrap();
+        CertificateDoc::V1(cert)
+    }
+
+    fn make_dummy_v2_doc(mechanism: cert::DeductiveMechanism) -> CertificateDoc {
+        let cert = cert::CertificateV2::build(
+            TrustTier::FormalDeductive,
+            mechanism,
+            "rust".into(),
+            polymorph_ais::types::Property::default(),
+            "f".into(),
+            1,
+            5,
+            "sha256:00".into(),
+            Vec::new(),
+            Vec::new(),
+            cert::ToolchainPin {
+                name: "verus".into(),
+                version: "0.2026.01.01".into(),
+                primary_binary_digest: "sha256:11".into(),
+                components: Vec::new(),
+                toolchain_id: None,
+                command: vec!["verus".into()],
+            },
+            cert::CertificateGuards {
+                vacuity_checked: true,
+                consistency_checked: true,
+                unwinding_assertions_discharged: None,
+            },
+            Vec::new(),
+            "",
+            "polymorph proof recheck --cert c.json",
+            cert::ArtifactKind::RerunSpec,
+            b"{}",
+        )
+        .unwrap();
+        CertificateDoc::V2(cert)
+    }
+
+    #[test]
+    fn recheck_cli_parses_allow_version_family_flag() {
+        use clap::Parser;
+        match ProofCli::try_parse_from([
+            "proof",
+            "recheck",
+            "--cert",
+            "c.json",
+            "--allow-version-family",
+        ])
+        .unwrap()
+        .cmd
+        {
+            ProofCmd::Recheck {
+                allow_version_family,
+                ..
+            } => assert!(allow_version_family),
+            other => panic!("unexpected parse: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn allow_version_family_guard_enforced() {
+        let v1 = make_dummy_v1_doc();
+        let v2_native = make_dummy_v2_doc(cert::DeductiveMechanism::NativeDeductive);
+        let v2_bounded = make_dummy_v2_doc(cert::DeductiveMechanism::BoundedUnwind);
+        let v2_kernel = make_dummy_v2_doc(cert::DeductiveMechanism::ProofTermKernel);
+
+        // Disabled flag is always allowed.
+        assert!(validate_version_family(&v1, false, false).is_ok());
+        assert!(validate_version_family(&v2_native, false, false).is_ok());
+
+        // Without --differential on ais-cert-v1 or non-proof_term_kernel ais-cert-v2 -> rejected.
+        assert!(validate_version_family(&v1, true, false).is_err());
+        assert!(validate_version_family(&v2_native, true, false).is_err());
+        assert!(validate_version_family(&v2_bounded, true, false).is_err());
+
+        // Paired with --differential OR proof_term_kernel -> accepted by version-family guard.
+        assert!(validate_version_family(&v1, true, true).is_ok());
+        assert!(validate_version_family(&v2_native, true, true).is_ok());
+        assert!(validate_version_family(&v2_kernel, true, false).is_ok());
+    }
+
+    #[test]
+    fn write_bytes_atomic_creates_parent_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("nested").join("deep").join("out.json");
+        write_bytes_atomic(&target, br#"{"ok":true}"#).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), br#"{"ok":true}"#);
     }
 
     #[test]
@@ -879,7 +1318,7 @@ mod tests {
         .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("events.json");
-        write_events(&path, &request, &response, None).unwrap();
+        write_events(&path, &request, &response, None, TrustTier::FormalDeductive).unwrap();
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap()
     }
 
@@ -892,6 +1331,7 @@ mod tests {
         assert_eq!(events[0]["tokens_estimated"], false);
         let finished = events.last().unwrap();
         assert_eq!(finished["type"], "ais_finished");
+        assert_eq!(finished["trust_tier"], "formal_deductive");
         assert_eq!(finished["cost"]["tokens"], 150);
         assert_eq!(finished["cost"]["tokens_estimated"], false);
     }
@@ -904,5 +1344,100 @@ mod tests {
         let finished = events.last().unwrap();
         assert_eq!(finished["cost"]["tokens"], 190);
         assert_eq!(finished["cost"]["tokens_estimated"], true);
+    }
+
+    #[tokio::test]
+    async fn build_llm_proposer_propagates_strict_config_offline_and_tls_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user_cfg = tmp.path().join("user.toml");
+        let proj_cfg = tmp.path().join("project.toml");
+        let paths = polymorph_core::config::ConfigPaths {
+            user_config: user_cfg.clone(),
+            project_config: proj_cfg.clone(),
+            user_policy: None,
+            system_policy: None,
+            trust_store: Some(tmp.path().join("trusted-repos.toml")),
+            repo_root: Some(tmp.path().to_path_buf()),
+        };
+        let overrides = polymorph_core::config::CliOverrides::default();
+
+        // 1. No providers configured -> benign NoProviders fallback.
+        std::fs::write(&user_cfg, "").unwrap();
+        std::fs::write(&proj_cfg, "").unwrap();
+        let res = build_llm_proposer_with_paths(
+            &paths,
+            None,
+            &overrides,
+            &polymorph_core::config::TrustOptions::default(),
+            false,
+        )
+        .await
+        .expect("empty providers should return Ok(NoProviders)");
+        assert!(matches!(res, ProposerBuildResult::NoProviders));
+
+        // 2. --strict-config with untrusted project key -> CliExit::USAGE_OR_STRICT_CONFIG (exit 2).
+        std::fs::write(&proj_cfg, "[agent]\nverify_cmds = [\"echo untrusted\"]\n").unwrap();
+        let strict_opts = polymorph_core::config::TrustOptions {
+            strict_config: true,
+            ..Default::default()
+        };
+        let err = match build_llm_proposer_with_paths(&paths, None, &overrides, &strict_opts, false)
+            .await
+        {
+            Ok(_) => panic!("strict-config violation must not fall back"),
+            Err(e) => e,
+        };
+        let exit = err
+            .downcast_ref::<crate::CliExit>()
+            .expect("must map strict config error to CliExit");
+        assert_eq!(exit.code, crate::CliExit::USAGE_OR_STRICT_CONFIG);
+
+        // 3. --offline with non-loopback provider -> hard error.
+        std::fs::write(&proj_cfg, "").unwrap();
+        std::fs::write(
+            &user_cfg,
+            "[[providers]]\nid = \"cloud\"\nbase_url = \"https://api.example.invalid/v1\"\nmodels = [\"cloud::m\"]\n",
+        )
+        .unwrap();
+        let err = match build_llm_proposer_with_paths(
+            &paths,
+            None,
+            &overrides,
+            &polymorph_core::config::TrustOptions::default(),
+            true,
+        )
+        .await
+        {
+            Ok(_) => panic!("offline non-loopback provider must fail loudly"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().to_lowercase().contains("offline"),
+            "unexpected offline error: {err}"
+        );
+
+        // 4. Cleartext non-loopback HTTP URL -> TLS validation hard error.
+        std::fs::write(
+            &user_cfg,
+            "[[providers]]\nid = \"insecure\"\nbase_url = \"http://api.example.invalid/v1\"\nmodels = [\"insecure::m\"]\n",
+        )
+        .unwrap();
+        let err = match build_llm_proposer_with_paths(
+            &paths,
+            None,
+            &overrides,
+            &polymorph_core::config::TrustOptions::default(),
+            false,
+        )
+        .await
+        {
+            Ok(_) => panic!("cleartext non-loopback HTTP provider must fail TLS validation"),
+            Err(e) => e,
+        };
+        let msg = err.to_string().to_lowercase();
+        assert!(
+            msg.contains("http") || msg.contains("https") || msg.contains("tls"),
+            "unexpected TLS error: {err}"
+        );
     }
 }

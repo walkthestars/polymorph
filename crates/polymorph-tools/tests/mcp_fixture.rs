@@ -1,7 +1,7 @@
 //! Fixture-server MCP tests.
 //!
 //! A REAL child speaks REAL MCP here: `fixtures/mcp_probe_server.py` (stdlib-only) is spawned
-//! through `TokioChildProcess` — the production path — while loopback duplexes covered the protocol
+//! through `TokioChildProcess` (the production path), while loopback duplexes covered the protocol
 //! shape in. Needs a Python 3 interpreter: `PYTHON_BIN`, else `python3`/`python` from `PATH` probed
 //! with `--version` (strict `Python 3` match — the broken WindowsApps alias fails the probe).
 //! Absent interpreter: LOUD skip (`eprintln!` + early return — reported as skip, never a silent
@@ -170,7 +170,7 @@ async fn reconnect_heals_after_break() {
 
 /// Record a wire transcript: the rmcp client talks to the fixture through a line-logging proxy, and
 /// every frame lands in `tests/cassettes/mcp_probe.json` (committed). The player replays this file;
-/// here we assert its method spine so the cassette can never silently rot (missing/extra frames
+/// this test asserts its method spine so the cassette can never silently rot (missing/extra frames
 /// fail loudly). The file is rewritten only with `POLYMORPH_RECORD_CASSETTE=1`.
 #[tokio::test]
 async fn record_transcript_to_cassette() {

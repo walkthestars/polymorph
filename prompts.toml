@@ -40,3 +40,11 @@ sha256 = "6204b0068f5e3f46b447c14baf2388074ce0430f6085172d43787cb68fed1d76"
 [packs.deepseek-deepseek-v4-1-flash-edit]
 path = "crates/polymorph-prompts/prompts/deepseek/deepseek-v4.1-flash/edit.md"
 sha256 = "1a35cb3f8063d12055833968c6535e8019d906e53393631947c60b4f607574e4"
+
+[packs.ollama-local-act]
+path = "crates/polymorph-prompts/prompts/ollama/local/act.md"
+sha256 = "02a7600ff9376e01f339588a58e03e9a723dd889d0ddc25f2c0d62717cdac940"
+
+[packs.ollama-local-review]
+path = "crates/polymorph-prompts/prompts/ollama/local/review.md"
+sha256 = "4c62c877e69c92911d364494cfec7ffa82cc5158267796e70190a5b3b54514f6"

@@ -35,6 +35,15 @@ pub const MAX_QUERY_CHARS: usize = 500;
 pub struct WebSpec {
     pub base_url: String,
     pub timeout: Duration,
+    pub offline: bool,
+}
+
+impl WebSpec {
+    /// Return a copy of this spec with offline mode enabled or disabled.
+    pub fn with_offline(mut self, offline: bool) -> Self {
+        self.offline = offline;
+        self
+    }
 }
 
 /// Validate one `[web]` table into a runnable spec.
@@ -49,9 +58,27 @@ pub fn validate(base_url: &str, timeout_secs: u64) -> anyhow::Result<WebSpec> {
             MAX_TIMEOUT_SECS
         );
     }
+    let parsed = url::Url::parse(base_url)
+        .map_err(|e| anyhow::anyhow!("web config has invalid `base_url` ({base_url:?}): {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        anyhow::bail!(
+            "web config `base_url` must use http or https (got scheme {:?})",
+            parsed.scheme()
+        );
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        anyhow::bail!("web config `base_url` must not contain userinfo");
+    }
+    if parsed.host_str().is_none() {
+        anyhow::bail!("web config `base_url` is missing a host");
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        anyhow::bail!("web config `base_url` must not contain query or fragment");
+    }
     Ok(WebSpec {
         base_url: base_url.trim_end_matches('/').to_string(),
         timeout: Duration::from_secs(timeout_secs),
+        offline: false,
     })
 }
 
@@ -137,13 +164,71 @@ fn unknown_code() -> String {
     "UNKNOWN".to_string()
 }
 
+/// Percent-encode one URL path segment, leaving only RFC 3986 unreserved
+/// characters unescaped.
+fn percent_encode_segment(seg: &str) -> String {
+    let mut out = String::with_capacity(seg.len());
+    for byte in seg.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Reject forbidden injection characters and traversal segments in URL builder
+/// inputs.
+fn validate_segment(label: &str, seg: &str) -> anyhow::Result<()> {
+    if seg.is_empty() {
+        anyhow::bail!("{label}: empty path segment");
+    }
+    if seg == "." || seg == ".." {
+        anyhow::bail!("{label}: traversal segment `{seg}` rejected");
+    }
+    if seg.contains("..") {
+        anyhow::bail!("{label}: traversal sequence `..` rejected");
+    }
+    for ch in seg.chars() {
+        if ch.is_control() || ch.is_whitespace() || matches!(ch, '?' | '#' | '\\' | '@' | '/' | '%')
+        {
+            anyhow::bail!("{label}: forbidden character {ch:?} in segment `{seg}`");
+        }
+    }
+    Ok(())
+}
+
+/// Reject control chars, whitespace, backslashes, queries, or duplicate `#` in
+/// an echoed fragment.
+fn validate_fragment(label: &str, frag: &str) -> anyhow::Result<()> {
+    for ch in frag.chars() {
+        if ch.is_control() || ch.is_whitespace() || matches!(ch, '?' | '#' | '\\') {
+            anyhow::bail!("{label}: forbidden character {ch:?} in fragment");
+        }
+    }
+    if frag.contains("..") {
+        anyhow::bail!("{label}: traversal sequence `..` rejected in fragment");
+    }
+    Ok(())
+}
+
 /// Split an optional `#fragment` off a scheme remainder. Fragments never ride HTTP — the caller
 /// fetches without it and echoes it (never stripped silently).
-fn split_fragment(rest: &str) -> (&str, Option<String>) {
+fn split_fragment<'a>(label: &str, rest: &'a str) -> anyhow::Result<(&'a str, Option<String>)> {
+    if rest.chars().any(|c| c.is_control()) {
+        anyhow::bail!("{label}: control character rejected");
+    }
     match rest.split_once('#') {
-        Some((base, frag)) if !frag.is_empty() => (base, Some(frag.to_string())),
-        Some((base, _)) => (base, None),
-        None => (rest, None),
+        Some((base, frag)) if !frag.is_empty() => {
+            validate_fragment(label, frag)?;
+            Ok((base, Some(frag.to_string())))
+        }
+        Some((base, _)) => Ok((base, None)),
+        None => Ok((rest, None)),
     }
 }
 
@@ -151,21 +236,44 @@ fn split_fragment(rest: &str) -> (&str, Option<String>) {
 /// Blob pages (not raw: serica refuses `text/plain`) + `HEAD` default
 /// ref (both live-proven). Path optional → repo landing page.
 pub fn github_url(rest: &str) -> anyhow::Result<(String, Option<String>)> {
-    let (base, fragment) = split_fragment(rest);
+    let (base, fragment) = split_fragment("gh", rest)?;
+    if base.contains('?') || base.contains('\\') || base.chars().any(char::is_whitespace) {
+        anyhow::bail!("gh: query, backslash, or whitespace rejected in `{rest}`");
+    }
     let (repo_path, reference) = match base.split_once('@') {
-        Some((p, r)) if !r.is_empty() => (p, r.to_string()),
-        _ => (base.split('@').next().unwrap_or(base), "HEAD".to_string()),
+        Some((p, r)) => {
+            if r.contains('@') {
+                anyhow::bail!("gh: multiple `@` characters rejected in `{rest}`");
+            }
+            if r.is_empty() {
+                anyhow::bail!("gh: empty ref after `@` rejected in `{rest}`");
+            }
+            validate_segment("gh ref", r)?;
+            (p, r.to_string())
+        }
+        None => (base, "HEAD".to_string()),
     };
     let mut parts = repo_path.splitn(3, '/');
     let (owner, repo) = match (parts.next(), parts.next()) {
         (Some(o), Some(r)) if !o.is_empty() && !r.is_empty() => (o, r),
-        _ => anyhow::bail!("gh: want `gh://owner/repo[/path][@ref]"),
+        _ => anyhow::bail!("gh: want `gh://owner/repo[/path][@ref]`"),
     };
+    validate_segment("gh owner", owner)?;
+    validate_segment("gh repo", repo)?;
+    let owner_enc = percent_encode_segment(owner);
+    let repo_enc = percent_encode_segment(repo);
     let path = parts.next().unwrap_or("");
     let url = if path.is_empty() {
-        format!("https://github.com/{owner}/{repo}")
+        format!("https://github.com/{owner_enc}/{repo_enc}")
     } else {
-        format!("https://github.com/{owner}/{repo}/blob/{reference}/{path}")
+        let mut encoded_segments = Vec::new();
+        for seg in path.split('/') {
+            validate_segment("gh path", seg)?;
+            encoded_segments.push(percent_encode_segment(seg));
+        }
+        let ref_enc = percent_encode_segment(&reference);
+        let path_enc = encoded_segments.join("/");
+        format!("https://github.com/{owner_enc}/{repo_enc}/blob/{ref_enc}/{path_enc}")
     };
     Ok((url, fragment))
 }
@@ -176,16 +284,19 @@ pub fn github_url(rest: &str) -> anyhow::Result<(String, Option<String>)> {
 /// Pinned versions can 403 upstream (bot-wall, live-proven) — the
 /// server error surfaces verbatim, never masked.
 pub fn npm_url(rest: &str) -> anyhow::Result<(String, Option<String>)> {
-    let (base, fragment) = split_fragment(rest);
+    let (base, fragment) = split_fragment("npm", rest)?;
+    if base.contains('?') || base.contains('\\') || base.chars().any(char::is_whitespace) {
+        anyhow::bail!("npm: query, backslash, or whitespace rejected in `{rest}`");
+    }
     // Version `@` is the LAST `@` past position 0 (`@scope/name` alone
-    // carries no version; a trailing `@` means latest).
+    // carries no version; a trailing `@` is rejected).
     let (name, version) = match base.rfind('@') {
         Some(i) if i > 0 => {
             let (n, v) = base.split_at(i);
             if v.len() > 1 {
                 (n, Some(&v[1..]))
             } else {
-                (n, None)
+                anyhow::bail!("npm: empty version after `@` rejected in `{rest}`");
             }
         }
         _ => (base, None),
@@ -193,31 +304,51 @@ pub fn npm_url(rest: &str) -> anyhow::Result<(String, Option<String>)> {
     // Valid names: `pkg` or `@scope/pkg` — anything more slashed is a
     // file path, which has no servable HTML mapping (unpkg serves
     // JSON/tarball serica refuses) → fail-closed naming it.
-    let valid = if let Some(stripped) = name.strip_prefix('@') {
+    let encoded_name = if let Some(stripped) = name.strip_prefix('@') {
         let mut p = stripped.split('/');
-        matches!((p.next(), p.next(), p.next()), (Some(s), Some(n), None) if !s.is_empty() && !n.is_empty())
+        match (p.next(), p.next(), p.next()) {
+            (Some(s), Some(n), None) if !s.is_empty() && !n.is_empty() => {
+                validate_segment("npm scope", s)?;
+                validate_segment("npm package", n)?;
+                format!("@{}/{}", percent_encode_segment(s), percent_encode_segment(n))
+            }
+            _ => anyhow::bail!(
+                "npm: file-level reads (`npm://pkg/file`) have no extractable page — use `npm://name[@version]`"
+            ),
+        }
+    } else if !name.is_empty() && !name.contains('/') {
+        validate_segment("npm package", name)?;
+        percent_encode_segment(name)
     } else {
-        !name.is_empty() && !name.contains('/')
+        anyhow::bail!(
+            "npm: file-level reads (`npm://pkg/file`) have no extractable page — use `npm://name[@version]`"
+        );
     };
-    if !valid {
-        anyhow::bail!("npm: file-level reads (`npm://pkg/file`) have no extractable page — use `npm://name[@version]`");
-    }
     let url = match version {
-        Some(v) => format!("https://www.npmjs.com/package/{name}/v/{v}"),
-        None => format!("https://www.npmjs.com/package/{name}"),
+        Some(v) => {
+            validate_segment("npm version", v)?;
+            format!(
+                "https://www.npmjs.com/package/{encoded_name}/v/{}",
+                percent_encode_segment(v)
+            )
+        }
+        None => format!("https://www.npmjs.com/package/{encoded_name}"),
     };
     Ok((url, fragment))
 }
 
 /// `arxiv://id[#frag]` → ar5iv HTML (proven clean extract). The id
-/// passes through VERBATIM (no version normalization invented —
-/// server errors surface as-is).
+/// passes through after segment hygiene and percent-encoding.
 pub fn arxiv_url(rest: &str) -> anyhow::Result<(String, Option<String>)> {
-    let (base, fragment) = split_fragment(rest);
+    let (base, fragment) = split_fragment("arxiv", rest)?;
     if base.trim().is_empty() || base.contains('/') {
         anyhow::bail!("arxiv: want `arxiv://id` (e.g. `arxiv://1706.03762`)");
     }
-    Ok((format!("https://ar5iv.org/html/{base}"), fragment))
+    validate_segment("arxiv id", base)?;
+    Ok((
+        format!("https://ar5iv.org/html/{}", percent_encode_segment(base)),
+        fragment,
+    ))
 }
 
 /// Wire one `[web]` table (the `wire_renderdoc` shape): validate +
@@ -274,9 +405,16 @@ pub async fn search(
     if let Some(lang) = lang {
         params.push(("lang", lang.to_string()));
     }
+    let mut req_url = url::Url::parse(&format!("{}/api/v1/search", spec.base_url))
+        .map_err(|e| WebError::BadArg(format!("search: invalid base_url: {e}")))?;
+    {
+        let mut qp = req_url.query_pairs_mut();
+        for (k, v) in &params {
+            qp.append_pair(k, v);
+        }
+    }
     let resp = client
-        .get(format!("{}/api/v1/search", spec.base_url))
-        .query(&params)
+        .get(req_url)
         .send()
         .await
         .map_err(|e| send_err(e, "search", spec))?;
@@ -290,10 +428,30 @@ pub async fn extract(spec: &WebSpec, url: &str) -> Result<ExtractReport, WebErro
     if url.is_empty() {
         return Err(WebError::BadArg("extract: `url` must be non-empty".into()));
     }
+    let parsed = url::Url::parse(url)
+        .map_err(|e| WebError::BadArg(format!("extract: invalid URL ({url:?}): {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(WebError::BadArg(format!(
+            "extract: unsupported scheme {:?}",
+            parsed.scheme()
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(WebError::BadArg(
+            "extract: userinfo in URL is rejected".into(),
+        ));
+    }
+    if spec.offline {
+        return Err(WebError::BadArg(
+            "extract: disabled in offline/localhost-only mode".into(),
+        ));
+    }
     let client = client_for(spec)?;
+    let mut req_url = url::Url::parse(&format!("{}/api/v1/extract", spec.base_url))
+        .map_err(|e| WebError::BadArg(format!("extract: invalid base_url: {e}")))?;
+    req_url.query_pairs_mut().append_pair("url", url);
     let resp = client
-        .get(format!("{}/api/v1/extract", spec.base_url))
-        .query(&[("url", url)])
+        .get(req_url)
         .send()
         .await
         .map_err(|e| send_err(e, "extract", spec))?;
@@ -301,8 +459,31 @@ pub async fn extract(spec: &WebSpec, url: &str) -> Result<ExtractReport, WebErro
 }
 
 fn client_for(spec: &WebSpec) -> Result<reqwest::Client, WebError> {
+    if spec.offline {
+        return Err(WebError::BadArg(
+            "web client disabled in offline/localhost-only mode".into(),
+        ));
+    }
+    let parsed = url::Url::parse(&spec.base_url)
+        .map_err(|e| WebError::BadArg(format!("invalid web base_url: {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(WebError::BadArg(format!(
+            "disallowed web base_url scheme: {}",
+            parsed.scheme()
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(WebError::BadArg(
+            "web base_url must not contain userinfo".into(),
+        ));
+    }
+    if parsed.host_str().is_none() {
+        return Err(WebError::BadArg("web base_url is missing host".into()));
+    }
     reqwest::Client::builder()
         .timeout(spec.timeout)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| WebError::Transport(format!("web client build failed: {e}")))
 }
@@ -695,5 +876,85 @@ mod tests {
         );
         assert!(arxiv_url("").is_err());
         assert!(arxiv_url("a/b").is_err());
+    }
+
+    #[test]
+    fn web_url_helpers_reject_traversal_query_and_fragment_injection() {
+        let bad_gh = [
+            "owner/repo/../secret",
+            "owner/repo/a/../../secret",
+            "../repo/file.rs",
+            "owner/../file.rs",
+            "owner/repo/file.rs?raw=1",
+            "owner/repo/file.rs#a#b",
+            "owner/repo/file.rs#a?b=c",
+            "owner/repo\\evil",
+            "owner/repo/a@b/c",
+            "owner/repo@main@evil",
+            "owner/repo/a//b",
+            "owner/repo/a b.rs",
+            "owner/repo/a\nb.rs",
+            "owner/repo/%2e%2e/secret",
+            "owner/repo@",
+        ];
+        for raw in bad_gh {
+            assert!(github_url(raw).is_err(), "expected gh reject for {raw:?}");
+        }
+
+        let bad_npm = [
+            "../evil",
+            "react?foo=bar",
+            "react#a#b",
+            "react#a?b=c",
+            "react\\evil",
+            "react@18?evil=1",
+            "react@../1",
+            "@../pkg",
+            "@scope/..",
+            "@scope/pkg@1@2",
+            "react@",
+            "my pkg",
+            "pkg\x00name",
+            "pkg%2fsecret",
+        ];
+        for raw in bad_npm {
+            assert!(npm_url(raw).is_err(), "expected npm reject for {raw:?}");
+        }
+
+        let bad_arxiv = [
+            "..",
+            "1706.03762?format=pdf",
+            "1706.03762#a#b",
+            "1706.03762#a?x=1",
+            "1706.03762\\evil",
+            "1706.03762@v2",
+            "1706 03762",
+            "1706\r\n03762",
+            "1706%2e03762",
+            "1706..03762",
+        ];
+        for raw in bad_arxiv {
+            assert!(arxiv_url(raw).is_err(), "expected arxiv reject for {raw:?}");
+        }
+
+        assert!(validate("ftp://127.0.0.1:3000", 5).is_err());
+        assert!(validate("http://user:pass@127.0.0.1:3000", 5).is_err());
+        assert!(validate("http://127.0.0.1:3000?x=1", 5).is_err());
+        assert!(validate("http://127.0.0.1:3000#frag", 5).is_err());
+    }
+
+    #[tokio::test]
+    async fn offline_web_spec_rejects_search_and_extract() {
+        let offline = validate("http://127.0.0.1:9", 5)
+            .unwrap()
+            .with_offline(true);
+        assert!(matches!(
+            search(&offline, "rust", 1, 1, None).await,
+            Err(WebError::BadArg(_))
+        ));
+        assert!(matches!(
+            extract(&offline, "https://example.com").await,
+            Err(WebError::BadArg(_))
+        ));
     }
 }

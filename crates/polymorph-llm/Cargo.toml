@@ -20,7 +20,8 @@ uuid.workspace = true
 futures.workspace = true
 regex.workspace = true
 reqwest.workspace = true
-polymorph-core = { version = "1.0.0", path = "../polymorph-core" }
+url.workspace = true
+polymorph-core = { version = "1.2.0", path = "../polymorph-core" }
 
 [dev-dependencies]
 tempfile.workspace = true

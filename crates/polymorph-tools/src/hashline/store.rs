@@ -98,8 +98,7 @@ mod tests {
     #[test]
     fn identical_files_share_a_tag() {
         // Regression pin: two files with byte-identical content mint the same
-        // tag, and BOTH must verify (the store used to key tags globally, so
-        // the second mint stole the first file's binding).
+        // tag, and both must verify (bindings are scoped per path, not globally).
         let mut s = SnapshotStore::new();
         let ta = s.mint(Path::new("a"), "same");
         let tb = s.mint(Path::new("b"), "same");

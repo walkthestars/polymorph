@@ -2,6 +2,11 @@
 
 use crate::{Registry, ToolDef};
 
+/// Timeout applied to MCP child spawn/initialize and `list_tools`.
+pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Timeout applied to individual MCP `call_tool` invocations.
+pub const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Server descriptor: which child to spawn.
 #[derive(Debug, Clone, PartialEq)]
 pub struct McpServerSpec {
@@ -13,8 +18,55 @@ pub struct McpServerSpec {
 impl McpServerSpec {
     fn command(&self) -> tokio::process::Command {
         let mut c = tokio::process::Command::new(&self.cmd);
+        polymorph_core::env_scrub::apply_default_tokio(&mut c);
         c.args(&self.args);
+        c.kill_on_drop(true);
         c
+    }
+}
+
+/// Child-process stdio transport bound to a [`polymorph_core::proc_tree::ProcessTreeGuard`]
+/// so MCP server grandchildren are reaped on close or drop.
+pub struct ManagedChildTransport {
+    child: tokio::process::Child,
+    tree_guard: polymorph_core::proc_tree::ProcessTreeGuard,
+    transport: rmcp::transport::async_rw::AsyncRwTransport<
+        rmcp::RoleClient,
+        tokio::process::ChildStdout,
+        tokio::process::ChildStdin,
+    >,
+}
+
+impl Drop for ManagedChildTransport {
+    fn drop(&mut self) {
+        let _ = self.tree_guard.kill_tree();
+    }
+}
+
+impl rmcp::transport::Transport<rmcp::RoleClient> for ManagedChildTransport {
+    type Error = std::io::Error;
+
+    fn send(
+        &mut self,
+        item: rmcp::service::TxJsonRpcMessage<rmcp::RoleClient>,
+    ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send + 'static {
+        self.transport.send(item)
+    }
+
+    fn receive(
+        &mut self,
+    ) -> impl std::future::Future<Output = Option<rmcp::service::RxJsonRpcMessage<rmcp::RoleClient>>>
+           + Send {
+        self.transport.receive()
+    }
+
+    async fn close(&mut self) -> Result<(), Self::Error> {
+        let _ = self.transport.close().await;
+        let _ = self.tree_guard.kill_tree();
+        let _ = self.child.kill().await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), self.child.wait()).await;
+        self.tree_guard.disarm();
+        Ok(())
     }
 }
 
@@ -109,43 +161,62 @@ impl McpToolInfo {
     }
 }
 
-/// Spawn the stdio transport for one server. Thin over
-/// `TokioChildProcess::builder().spawn()` — no logic, so the only test is
-/// the negative (missing binary fails fast, no hang, no spawn).
-pub fn spawn_stdio_transport(
-    spec: &McpServerSpec,
-) -> std::io::Result<rmcp::transport::TokioChildProcess> {
+/// Spawn the stdio transport for one server inside a managed OS process tree
+/// with a scrubbed environment.
+pub fn spawn_stdio_transport(spec: &McpServerSpec) -> std::io::Result<ManagedChildTransport> {
     if !valid_server_id(&spec.id) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("mcp server id {:?} must match [A-Za-z0-9-]+", spec.id),
         ));
     }
-    let (transport, _stderr) =
-        rmcp::transport::TokioChildProcess::builder(spec.command()).spawn()?;
-    Ok(transport)
+    let mut cmd = spec.command();
+    cmd.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let (mut child, tree_guard) = polymorph_core::proc_tree::spawn_tokio_in_tree(&mut cmd)?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| std::io::Error::other("mcp stdin not piped"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| std::io::Error::other("mcp stdout not piped"))?;
+    let transport =
+        rmcp::transport::async_rw::AsyncRwTransport::<rmcp::RoleClient, _, _>::new(stdout, stdin);
+    Ok(ManagedChildTransport {
+        child,
+        tree_guard,
+        transport,
+    })
 }
 
-/// Serve a client over a spawned stdio transport and list its tools.
-/// Transport-generic by construction (duplex loopback in tests, child
-/// stdio in production — the same `.serve()` call both ways).
+/// Serve a client over a spawned stdio transport with a connect timeout.
 pub async fn connect_stdio(
     spec: &McpServerSpec,
 ) -> anyhow::Result<rmcp::service::RunningService<rmcp::RoleClient, ()>> {
     let transport = spawn_stdio_transport(spec)
         .map_err(|e| anyhow::anyhow!("mcp server {}: spawn failed: {e}", spec.id))?;
-    rmcp::ServiceExt::serve((), transport)
+    tokio::time::timeout(CONNECT_TIMEOUT, rmcp::ServiceExt::serve((), transport))
         .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "mcp server {}: initialize timed out after {:?}",
+                spec.id,
+                CONNECT_TIMEOUT
+            )
+        })?
         .map_err(|e| anyhow::anyhow!("mcp server {}: initialize failed: {e}", spec.id))
 }
 
-/// Read one server's tool list off a running client.
+/// Read one server's tool list off a running client with a timeout.
 pub async fn remote_tool_infos(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
 ) -> anyhow::Result<Vec<McpToolInfo>> {
-    let listed = client
-        .list_tools(None)
+    let listed = tokio::time::timeout(CONNECT_TIMEOUT, client.list_tools(None))
         .await
+        .map_err(|_| anyhow::anyhow!("mcp list_tools timed out after {:?}", CONNECT_TIMEOUT))?
         .map_err(|e| anyhow::anyhow!("mcp list_tools failed: {e}"))?;
     Ok(listed.tools.iter().map(McpToolInfo::from_rmcp).collect())
 }
@@ -270,9 +341,16 @@ pub async fn call_mcp_tool(
     })?;
     let mut params = rmcp::model::CallToolRequestParams::new(tool.to_string());
     params.arguments = Some(obj);
-    let result = client.call_tool(params).await;
+    let result = tokio::time::timeout(CALL_TIMEOUT, client.call_tool(params)).await;
     let result = match result {
-        Err(e) => {
+        Err(_) => {
+            pool.lock().await.clients.remove(server);
+            return Err(CallError::Failed(anyhow::anyhow!(
+                "mcp {name}: call timed out after {:?}",
+                CALL_TIMEOUT
+            )));
+        }
+        Ok(Err(e)) => {
             // Evict the poisoned client: the transport is broken, so
             // the next call reconnects from spec instead of failing on a
             // dead handle forever.
@@ -281,7 +359,7 @@ pub async fn call_mcp_tool(
                 "mcp {name}: call failed: {e}"
             )));
         }
-        Ok(r) => r,
+        Ok(Ok(r)) => r,
     };
     if result.is_error == Some(true) {
         return Err(CallError::Failed(anyhow::anyhow!(

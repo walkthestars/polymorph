@@ -15,8 +15,12 @@ use clap::{Args, CommandFactory, Parser, Subcommand};
 use clap_complete::{generate, Shell};
 
 mod clean;
+mod exports;
+mod ledger;
+mod onboard;
 mod proof;
 mod tracing_setup;
+mod trust_rollback;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -40,6 +44,24 @@ struct Cli {
     /// merged file+env value untouched.
     #[arg(long, global = true, action = clap::ArgAction::SetTrue)]
     debug: bool,
+
+    /// Trust `./.polymorph/config.toml` for this invocation (still bounded by
+    /// user/system policies and conjunctive LayeredGate rules).
+    #[arg(long = "trust-repo-config", global = true, action = clap::ArgAction::SetTrue)]
+    trust_repo_config: bool,
+
+    /// Ignore `./.polymorph/config.toml` for this invocation.
+    #[arg(long = "no-project-config", global = true, action = clap::ArgAction::SetTrue)]
+    no_project_config: bool,
+
+    /// Treat any stripped untrusted key in `./.polymorph/config.toml` as fatal (exit 2).
+    #[arg(long = "strict-config", global = true, action = clap::ArgAction::SetTrue)]
+    strict_config: bool,
+
+    /// Enforce offline / localhost-only network egress (`no_proxy`, no redirects,
+    /// loopback-only endpoints, `update-catalog` and web tools disabled).
+    #[arg(long, global = true, action = clap::ArgAction::SetTrue)]
+    offline: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -58,8 +80,15 @@ enum Commands {
         #[arg(long)]
         scope: Option<String>,
     },
-    /// MCP stdio server: one bounded drive tool for Claude Code, Codex, Cursor, or any MCP client.
-    Mcp {},
+    /// MCP stdio server: bounded drive, invariant-synthesis, and certificate-recheck tools for Claude Code, Codex, Cursor, or any MCP client.
+    Mcp {
+        /// Allowed repository root directory for `drive` (repeatable; defaults to cwd).
+        #[arg(long = "allow-repo")]
+        allow_repo: Vec<std::path::PathBuf>,
+        /// Reject any `drive` request supplying `verify_cmds`.
+        #[arg(long, action = clap::ArgAction::SetTrue)]
+        no_verify_cmds: bool,
+    },
     /// Session management.
     Sessions {
         #[command(subcommand)]
@@ -90,8 +119,9 @@ enum Commands {
         #[command(subcommand)]
         cmd: ReviewCmd,
     },
-    /// Experimental. Proofs over the `ais-core` fragment: run a request to a
-    /// verdict, re-check a certificate, run the benchmark. Needs `z3` on PATH;
+    /// Experimental. Proofs over `ais-core`/Z3, Rust/Verus, and C/CBMC: run a
+    /// request to a verdict, re-check a certificate, or run the benchmark.
+    /// Requires the corresponding backend toolchain (`z3`, `verus`, or `cbmc`);
     /// see docs/PROOF.md.
     Proof {
         #[command(subcommand)]
@@ -101,6 +131,32 @@ enum Commands {
         #[command(subcommand)]
         cmd: EvalCmd,
     },
+    /// Manage hash-pinned trusted repositories (`~/.config/polymorph/trusted-repos.toml`).
+    Trust {
+        #[command(subcommand)]
+        cmd: trust_rollback::TrustCmd,
+    },
+    /// Inspect, recover, or discard unrecovered `.polymorph/active-rollback/` journals.
+    Rollback {
+        #[command(subcommand)]
+        cmd: trust_rollback::RollbackCmd,
+    },
+    /// Idempotent local-first setup for MCP clients, Ollama defaults, and language presets.
+    Init(onboard::InitArgs),
+    /// Read-only zero-token preflight diagnostics (`doctor-v1` with `--json`).
+    Doctor(onboard::DoctorArgs),
+    /// Verify append-only hash-chained `ledger-v1` JSONL files and optional DSSE attestations.
+    Ledger {
+        #[command(subcommand)]
+        cmd: ledger::LedgerCmd,
+    },
+    /// Export offline single-file HTML execution traces from `--events-json` or `ledger.jsonl`.
+    Trace {
+        #[command(subcommand)]
+        cmd: exports::TraceCmd,
+    },
+    /// Render a deterministic Markdown PR summary from `--events-json` or `ledger.jsonl`.
+    Report(exports::ReportArgs),
     /// Refresh the models.dev capability catalog.
     UpdateCatalog {
         /// Override the registry URL (default: models.dev; tests use a mock).
@@ -265,8 +321,9 @@ enum ReviewCmd {
     },
     /// Drive a PLAN.md file through per-task reviewer loops with executor write-back. Text-only
     /// plan fixer; needs key, like `run`. Never overwrites the input (`--out` required for the
-    /// updated PLAN.md); `--checkpoint` JSON resumes/saves run state (opt-in). Exit 0 on a
-    /// completed drive (the report judges, run precedent — not a CI gate).
+    /// updated PLAN.md); `--checkpoint` JSON resumes/saves run state (opt-in). Exits 0 only when
+    /// every task passes; exits 1 on failure, escalation, write-back error, or blocked tasks
+    /// unless `--allow-partial-exit-zero` is passed.
     PlanDrive {
         #[command(flatten)]
         args: Box<ReviewPlanArgs>,
@@ -279,13 +336,13 @@ enum ReviewCmd {
 #[derive(Debug, Args)]
 struct ReviewRunArgs {
     /// Goal the reviewer holds the artifact to.
-    #[arg(long)]
-    goal: String,
+    #[arg(long, required_unless_present = "drive_spec_file")]
+    goal: Option<String>,
     /// Path to the artifact file under review (read-only; its path is
     /// shared with the reviewer so findings name real files). Required
-    /// unless `--artifact-files` or `--diff` is given; with either, it is
-    /// the first member of the artifact set.
-    #[arg(long, required_unless_present_any = ["artifact_files", "diff"])]
+    /// unless `--artifact-files`, `--diff`, or `--drive-spec-file` is given;
+    /// with either set flag, it is the first member of the artifact set.
+    #[arg(long, required_unless_present_any = ["artifact_files", "diff", "drive_spec_file"])]
     artifact_file: Option<std::path::PathBuf>,
     /// Multi-file artifact set, repeatable: a path, or a glob (`*?[{`; matched against workdir-
     /// relative paths, gitignore-aware, re-expanded every round) graded together with `--artifact-
@@ -319,8 +376,12 @@ struct ReviewRunArgs {
     /// drive runs in ONE detached worktree of its HEAD, removed when the
     /// drive ends (passed or not); the repo's own tree and index are never
     /// written. Artifact paths are repo-relative.
-    #[arg(long)]
+    #[arg(long = "worktree-repo", alias = "repo")]
     repo: Option<std::path::PathBuf>,
+    /// Read drive parameters from a JSON spec file (avoids argv exposure and
+    /// leading-hyphen parsing errors on goal, criteria, verify commands, and diff base).
+    #[arg(long = "drive-spec-file")]
+    pub drive_spec_file: Option<std::path::PathBuf>,
     /// Review-pack file (default: muse-spark-1.3 review pack, read-only).
     #[arg(long, default_value = "prompts/muse/muse-spark-1.3/review.md")]
     review_pack: std::path::PathBuf,
@@ -356,8 +417,8 @@ struct ReviewRunArgs {
     /// request in this JSON file (format in docs/PROOF.md; source paths
     /// resolve against the workdir) and veto a
     /// pass unless every obligation discharges. The highest deterministic gate:
-    /// proof > tests > LSP > review. Applies to units in the `ais-core`
-    /// fragment; a Rust artifact needs a companion `.ais` model.
+    /// proof > tests > LSP > review. Supports `ais-core`/Z3, Rust/Verus, and
+    /// C/CBMC backends.
     #[arg(long)]
     proof_request: Option<std::path::PathBuf>,
     /// Read-only reviewer tools: the reviewer may `read`/ `grep`/`glob` the drive's workdir (plus
@@ -398,6 +459,42 @@ struct ReviewRunArgs {
     /// / `LEFT BEHIND` via git status).
     #[arg(long = "on-fail", value_name = "MODE", value_parser = ["rollback", "keep"])]
     on_fail: Option<String>,
+    /// Edit tool format override for fixer turns (`auto`, `hashline`, or `str_replace`).
+    #[arg(long = "edit-format", value_parser = parse_edit_format)]
+    pub edit_format: Option<polymorph_core::config::EditFormat>,
+    /// Protect test files and verify-command targets during fixer turns.
+    #[arg(long = "protect-tests", action = clap::ArgAction::SetTrue)]
+    pub protect_tests: bool,
+    /// Opt-in override allowing fixer edits to harness/protected metadata paths.
+    #[arg(long = "allow-harness-edits", action = clap::ArgAction::SetTrue)]
+    pub allow_harness_edits: bool,
+    /// Opt-in override allowing fixer edits to `.gitignore`.
+    #[arg(long = "allow-gitignore-edit", action = clap::ArgAction::SetTrue)]
+    pub allow_gitignore_edit: bool,
+    /// Write an atomic `receipt-v1` JSON completion receipt here.
+    #[arg(long = "receipt-out")]
+    pub receipt_out: Option<std::path::PathBuf>,
+    /// Append canonical hash-chained `ledger-v1` JSONL records here
+    /// (falls back to trusted `[agent] ledger_path` when omitted).
+    #[arg(long = "ledger")]
+    pub ledger: Option<std::path::PathBuf>,
+    /// Write a SARIF 2.1.0 report of findings, LSP errors, and proof vetoes here.
+    #[arg(long = "sarif-out")]
+    pub sarif_out: Option<std::path::PathBuf>,
+    /// Write a DSSE v1 / in-toto Statement v1 attestation envelope here.
+    #[arg(long = "attest-out")]
+    pub attest_out: Option<std::path::PathBuf>,
+    /// Optional Ed25519 signing key file for `--attest-out`
+    /// (PKCS#8 PEM or 32-byte raw/hex/base64; falls back to `POLYMORPH_LEDGER_SIGNING_KEY`
+    /// when non-empty).
+    #[arg(long = "signing-key")]
+    pub signing_key: Option<std::path::PathBuf>,
+    /// Disable all verify commands, including `[agent] verify_cmds` from config.
+    #[arg(long = "no-verify-cmds", action = clap::ArgAction::SetTrue)]
+    pub no_verify_cmds: bool,
+    /// Internal flag set when a parent process already holds the repository drive lock.
+    #[arg(long = "lock-held-by-parent", action = clap::ArgAction::SetTrue, hide = true)]
+    pub lock_held_by_parent: bool,
 }
 
 /// `review eval-ab` flags.
@@ -474,6 +571,16 @@ struct ReviewPlanArgs {
     /// Executor-pack file for plan mode (default: glm-5.3 plan pack).
     #[arg(long, default_value = "prompts/glm/glm-5.3/plan.md")]
     plan_pack: std::path::PathBuf,
+    /// Write the DriveEvent JSON array here atomically (creates parent dirs).
+    #[arg(long)]
+    events_json: Option<std::path::PathBuf>,
+    /// Append canonical hash-chained `ledger-v1` JSONL records here
+    /// (falls back to trusted `[agent] ledger_path` when omitted).
+    #[arg(long)]
+    ledger: Option<std::path::PathBuf>,
+    /// Return exit code 0 even if some DAG tasks failed or stayed blocked.
+    #[arg(long, action = clap::ArgAction::SetTrue)]
+    allow_partial_exit_zero: bool,
 }
 
 /// `review bench` flags.
@@ -652,6 +759,73 @@ struct EvalSweepArgs {
     min_rate: f64,
 }
 
+/// Typed non-zero CLI exit code carried through `anyhow::Error` and
+/// downcast at the top boundary in [`main`]. Using typed error returns instead
+/// of `std::process::exit` ensures async runtime shutdown, log-guard flushing,
+/// and RAII rollback guards always run.
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub(crate) struct CliExit {
+    pub code: u8,
+    pub message: String,
+}
+
+impl CliExit {
+    /// CLI usage error (clap) or `--strict-config` untrusted-key violation.
+    pub const USAGE_OR_STRICT_CONFIG: u8 = 2;
+    /// Cross-process `<repo>/.polymorph/drive.lock` busy.
+    pub const DRIVE_LOCK_BUSY: u8 = 3;
+    /// Unrecovered `.polymorph/active-rollback/` crash journal present.
+    pub const ROLLBACK_JOURNAL_PRESENT: u8 = 4;
+    /// User-interrupted execution (`Ctrl-C`).
+    pub const INTERRUPTED: u8 = 130;
+
+    pub fn new(code: u8, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+/// Map the top-level CLI result into a raw exit code byte, printing any
+/// diagnostic once. Separated from [`main`] so exit-code routing is directly
+/// unit-tested without spawning subprocesses (`std::process::ExitCode` does
+/// not implement `PartialEq`).
+fn resolve_exit_code(result: anyhow::Result<()>) -> u8 {
+    match result {
+        Ok(()) => 0,
+        Err(err) => {
+            if let Some(cli_exit) = err.downcast_ref::<CliExit>() {
+                if !cli_exit.message.is_empty() {
+                    eprintln!("{}", cli_exit.message);
+                }
+                return cli_exit.code;
+            }
+            if let Some(cfg_err) = err.downcast_ref::<polymorph_core::config::ConfigError>() {
+                if matches!(
+                    cfg_err,
+                    polymorph_core::config::ConfigError::StrictConfigViolation { .. }
+                ) {
+                    eprintln!("Error: {cfg_err}");
+                    return CliExit::USAGE_OR_STRICT_CONFIG;
+                }
+            }
+            if let Some(clap_err) = err.downcast_ref::<clap::Error>() {
+                let _ = clap_err.print();
+                return u8::try_from(clap_err.exit_code())
+                    .unwrap_or(CliExit::USAGE_OR_STRICT_CONFIG);
+            }
+            eprintln!("Error: {err:?}");
+            1
+        }
+    }
+}
+
+fn resolve_exit(result: anyhow::Result<()>) -> std::process::ExitCode {
+    std::process::ExitCode::from(resolve_exit_code(result))
+}
+
 /// Explicit runtime instead of `#[tokio::main]`, for a bounded shutdown.
 /// Dropping a runtime waits for every blocking task, and on Windows Tokio
 /// reads child pipes on blocking threads: one stranded grandchild holding a
@@ -659,19 +833,26 @@ struct EvalSweepArgs {
 /// after it printed its verdict. `async_main` still returns normally, so log
 /// guards and async destructors run first; only work still stuck after that
 /// is abandoned after [`SHUTDOWN_GRACE`].
-fn main() -> anyhow::Result<()> {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+fn main() -> std::process::ExitCode {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()?;
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("Error: failed to initialize async runtime: {err}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
     let result = runtime.block_on(async_main());
     runtime.shutdown_timeout(SHUTDOWN_GRACE);
-    result
+    resolve_exit(result)
 }
 
 const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 async fn async_main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
+    let cli = Cli::try_parse()?;
 
     if let Some(shell) = cli.completions {
         let mut cmd = Cli::command();
@@ -689,6 +870,8 @@ async fn async_main() -> anyhow::Result<()> {
     // Hoisted before the by-value `cli.command` match: afterwards `cli` is partially moved, so
     // whole-`cli` borrows must not appear in the arms.
     let overrides = cli_overrides(&cli);
+    let trust_opts = trust_options(&cli);
+    let offline = cli.offline;
     match cli.command {
         None => {
             // Substrate CLI: no interactive surface. Bare invocation prints
@@ -703,30 +886,69 @@ async fn async_main() -> anyhow::Result<()> {
             model,
             system,
             scope,
-        }) => run_exec(prompt, model, system, scope, overrides).await,
-        Some(Commands::Mcp {}) => polymorph_mcp::serve_stdio().await,
+        }) => {
+            run_exec(
+                prompt,
+                model,
+                system,
+                scope,
+                overrides,
+                &trust_opts,
+                offline,
+            )
+            .await
+        }
+        Some(Commands::Mcp {
+            allow_repo,
+            no_verify_cmds,
+        }) => {
+            let allowed_repos = if allow_repo.is_empty() {
+                vec![std::env::current_dir()?]
+            } else {
+                allow_repo
+            };
+            let cfg = polymorph_mcp::McpServerConfig {
+                allowed_repos,
+                no_verify_cmds,
+                offline: cli.offline,
+                trust_repo_config: cli.trust_repo_config,
+                no_project_config: cli.no_project_config,
+                strict_config: cli.strict_config,
+            };
+            polymorph_mcp::serve_stdio_with_config(cfg).await
+        }
         Some(Commands::Sessions { cmd }) => {
             let db = cli.db.clone().unwrap_or_else(default_db_path);
             run_sessions(cmd, &db).await
         }
         Some(Commands::Config { cmd }) => {
-            let (user_path, project_path) = polymorph_core::config::default_paths();
-            run_config(cmd, &user_path, &project_path, &overrides)
+            let paths = polymorph_core::config::ConfigPaths::default_for_cwd();
+            run_config(cmd, &paths, &overrides, &trust_opts, offline)
         }
         Some(Commands::Providers { cmd }) => {
-            let (user_path, project_path) = polymorph_core::config::default_paths();
-            let cfg = polymorph_core::config::load_with_cli(&user_path, &project_path, &overrides)?;
-            run_providers(cmd, &cfg)
+            let (loaded, _) = load_cwd_config_layered(&overrides, &trust_opts, offline)?;
+            run_providers(cmd, &loaded.config)
         }
         Some(Commands::Models { cmd }) => run_models(cmd),
         Some(Commands::Delegate { cmd }) => run_delegate(cmd).await,
         Some(Commands::Review { cmd }) => {
             let db = cli.db.clone().unwrap_or_else(default_db_path);
-            run_review(cmd, &overrides, &db).await
+            run_review(cmd, &overrides, &trust_opts, offline, &db).await
         }
-        Some(Commands::Proof { cmd }) => proof::run(cmd, &overrides).await,
-        Some(Commands::Eval { cmd }) => run_eval(cmd, &overrides).await,
-        Some(Commands::UpdateCatalog { url }) => run_update_catalog(url.as_deref()).await,
+        Some(Commands::Proof { cmd }) => {
+            proof::run_with_context(cmd, &overrides, &trust_opts, offline).await
+        }
+        Some(Commands::Eval { cmd }) => run_eval(cmd, &overrides, &trust_opts, offline).await,
+        Some(Commands::Trust { cmd }) => trust_rollback::run_trust(cmd),
+        Some(Commands::Rollback { cmd }) => trust_rollback::run_rollback(cmd),
+        Some(Commands::Init(args)) => onboard::run_init(args, offline).await,
+        Some(Commands::Doctor(args)) => onboard::run_doctor(args, &trust_opts, offline).await,
+        Some(Commands::Ledger { cmd }) => ledger::run_ledger(cmd),
+        Some(Commands::Trace { cmd }) => exports::run_trace(cmd),
+        Some(Commands::Report(args)) => exports::run_report(args),
+        Some(Commands::UpdateCatalog { url }) => {
+            run_update_catalog(url.as_deref(), &overrides, &trust_opts, offline).await
+        }
         Some(Commands::Clean {
             root,
             older_than_days,
@@ -764,6 +986,76 @@ async fn async_main() -> anyhow::Result<()> {
 fn cli_overrides(cli: &Cli) -> polymorph_core::config::CliOverrides {
     polymorph_core::config::CliOverrides {
         debug: cli.debug.then_some(true),
+    }
+}
+
+/// Trust boundary flags hoisted from global `Cli` options.
+fn trust_options(cli: &Cli) -> polymorph_core::config::TrustOptions {
+    polymorph_core::config::TrustOptions {
+        trust_repo_config: cli.trust_repo_config,
+        no_project_config: cli.no_project_config,
+        strict_config: cli.strict_config,
+    }
+}
+
+/// Load layered config with trust/policy enforcement, strict-config exit mapping,
+/// HTTPS/loopback provider validation, and offline loopback validation.
+fn load_config_layered(
+    paths: &polymorph_core::config::ConfigPaths,
+    overrides: &polymorph_core::config::CliOverrides,
+    trust_opts: &polymorph_core::config::TrustOptions,
+    cli_offline: bool,
+) -> anyhow::Result<(polymorph_core::config::LoadedConfig, bool)> {
+    let loaded = match polymorph_core::config::load_layered(paths, overrides, trust_opts) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            if matches!(
+                err.downcast_ref::<polymorph_core::config::ConfigError>(),
+                Some(polymorph_core::config::ConfigError::StrictConfigViolation { .. })
+            ) {
+                return Err(CliExit::new(CliExit::USAGE_OR_STRICT_CONFIG, err.to_string()).into());
+            }
+            return Err(err);
+        }
+    };
+    polymorph_core::config::validate_provider_urls(
+        &loaded.config.providers,
+        loaded.config.policy.allow_insecure_http,
+    )?;
+    let effective_offline = cli_offline
+        || loaded.config.policy.network_egress
+            == polymorph_core::config::NetworkEgress::LocalhostOnly;
+    if effective_offline {
+        for provider in &loaded.config.providers {
+            let trimmed = provider.base_url.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            polymorph_llm::validate_offline_url(trimmed).map_err(|reason| {
+                anyhow::anyhow!(
+                    "provider {:?} rejected in offline mode: {reason}",
+                    provider.id
+                )
+            })?;
+        }
+    }
+    Ok((loaded, effective_offline))
+}
+
+fn load_cwd_config_layered(
+    overrides: &polymorph_core::config::CliOverrides,
+    trust_opts: &polymorph_core::config::TrustOptions,
+    cli_offline: bool,
+) -> anyhow::Result<(polymorph_core::config::LoadedConfig, bool)> {
+    let paths = polymorph_core::config::ConfigPaths::default_for_cwd();
+    load_config_layered(&paths, overrides, trust_opts, cli_offline)
+}
+
+fn new_llm_client(offline: bool) -> anyhow::Result<polymorph_llm::LlmClient> {
+    if offline {
+        polymorph_llm::LlmClient::with_fresh_conversation().with_offline_egress()
+    } else {
+        Ok(polymorph_llm::LlmClient::with_fresh_conversation())
     }
 }
 
@@ -818,17 +1110,19 @@ async fn run_sessions(cmd: SessionsCmd, db: &std::path::Path) -> anyhow::Result<
 /// default paths.
 fn run_config(
     cmd: ConfigCmd,
-    user_path: &std::path::Path,
-    project_path: &std::path::Path,
+    paths: &polymorph_core::config::ConfigPaths,
     overrides: &polymorph_core::config::CliOverrides,
+    trust_opts: &polymorph_core::config::TrustOptions,
+    cli_offline: bool,
 ) -> anyhow::Result<()> {
     match cmd {
         ConfigCmd::Show => {
-            print!("{}", render_config(user_path, project_path, overrides)?);
+            let (loaded, _) = load_config_layered(paths, overrides, trust_opts, cli_offline)?;
+            print!("{}", format_config_show(&loaded)?);
             Ok(())
         }
         ConfigCmd::Set { key, value } => {
-            let msg = apply_config_set(user_path, project_path, &key, &value)?;
+            let msg = apply_config_set(&paths.user_config, &paths.project_config, &key, &value)?;
             println!("{msg}");
             Ok(())
         }
@@ -836,6 +1130,7 @@ fn run_config(
 }
 
 /// Render the merged (user < project < env < CLI) config as TOML.
+#[cfg(test)]
 fn render_config(
     user_path: &std::path::Path,
     project_path: &std::path::Path,
@@ -933,7 +1228,7 @@ fn apply_config_set(
     }
     std::fs::write(project_path, updated)
         .map_err(|e| anyhow::anyhow!("cannot write {}: {e}", project_path.display()))?;
-    // Live-reload proof: the file we just wrote must load back cleanly.
+    // Reload check: the written config file must parse back cleanly.
     let missing = std::path::Path::new("/nonexistent-polymorph-user-config.toml");
     polymorph_core::config::load(missing, project_path).map_err(|e| {
         anyhow::anyhow!(
@@ -1032,14 +1327,31 @@ fn catalog_cache_path() -> std::path::PathBuf {
 
 /// `update-catalog`: fetch models.dev → write cache. Network failure names the URL; an unrecognized
 /// shape refuses to clobber.
-async fn run_update_catalog(url: Option<&str>) -> anyhow::Result<()> {
+async fn run_update_catalog(
+    url: Option<&str>,
+    overrides: &polymorph_core::config::CliOverrides,
+    trust_opts: &polymorph_core::config::TrustOptions,
+    cli_offline: bool,
+) -> anyhow::Result<()> {
+    if cli_offline {
+        anyhow::bail!("offline mode denies update-catalog network fetch");
+    }
+    let (loaded, effective_offline) = load_cwd_config_layered(overrides, trust_opts, false)?;
     let url = url.unwrap_or(polymorph_llm::catalog::MODELS_DEV_URL);
+    if effective_offline
+        || loaded.config.policy.network_egress
+            == polymorph_core::config::NetworkEgress::LocalhostOnly
+    {
+        anyhow::bail!(
+            "offline mode (policy.network_egress = localhost_only) denies update-catalog network fetch from {url}"
+        );
+    }
     let dest = catalog_cache_path();
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| anyhow::anyhow!("cannot create {}: {e}", parent.display()))?;
     }
-    let n = polymorph_llm::catalog::update_catalog(url, &dest).await?;
+    let n = polymorph_llm::catalog::update_catalog_with_mode(url, &dest, effective_offline).await?;
     println!("catalog: {n} models cached at {}", dest.display());
     Ok(())
 }
@@ -1117,6 +1429,8 @@ async fn run_delegate(cmd: DelegateCmd) -> anyhow::Result<()> {
 async fn run_review(
     cmd: ReviewCmd,
     overrides: &polymorph_core::config::CliOverrides,
+    trust_opts: &polymorph_core::config::TrustOptions,
+    offline: bool,
     db: &std::path::Path,
 ) -> anyhow::Result<()> {
     use polymorph_core::{Finding, LoopConfig, Severity, Verdict, VerdictKind};
@@ -1234,9 +1548,10 @@ async fn run_review(
                 Err(e) => anyhow::bail!("invalid verdict: {e}"),
             }
         }
-        ReviewCmd::Run { args } => run_review_live(args, overrides).await,
+        ReviewCmd::Run { args } => run_review_live(args, overrides, trust_opts, offline).await,
         ReviewCmd::Drive { args, events_json } => {
-            run_review_drive(args, events_json, overrides).await
+            run_review_drive_with_context(args, events_json, overrides, trust_opts, offline, None)
+                .await
         }
         ReviewCmd::EvalAb { args } => {
             let ReviewEvalAbArgs {
@@ -1265,6 +1580,8 @@ async fn run_review(
                 review_model_b,
                 max_rounds,
                 overrides,
+                trust_opts,
+                offline,
             )
             .await
         }
@@ -1299,6 +1616,8 @@ async fn run_review(
                 loop_worktree,
                 preamble,
                 overrides,
+                trust_opts,
+                offline,
             )
             .await
         }
@@ -1313,6 +1632,9 @@ async fn run_review(
                 max_rounds,
                 review_pack,
                 plan_pack,
+                events_json,
+                ledger,
+                allow_partial_exit_zero,
             } = *args;
             run_plan_drive(
                 plan,
@@ -1322,8 +1644,13 @@ async fn run_review(
                 max_rounds,
                 review_pack,
                 plan_pack,
+                events_json,
+                ledger,
+                allow_partial_exit_zero,
                 db,
                 overrides,
+                trust_opts,
+                offline,
             )
             .await
         }
@@ -1352,6 +1679,8 @@ async fn run_bench_live(
     loop_worktree: bool,
     preamble: String,
     overrides: &polymorph_core::config::CliOverrides,
+    trust_opts: &polymorph_core::config::TrustOptions,
+    cli_offline: bool,
 ) -> anyhow::Result<()> {
     use polymorph_review::{
         AgenticFixRunner, BenchArm, BusExecutor, BusReviewer, LlmTarget, ReviewTurnRunner,
@@ -1383,8 +1712,11 @@ async fn run_bench_live(
     }
     let review_system = polymorph_review::load_pack(&review_pack)?;
     let exec_system = polymorph_review::load_pack(&exec_pack)?;
-    let (user_path, project_path) = polymorph_core::config::default_paths();
-    let cfg = polymorph_core::config::load_with_cli(&user_path, &project_path, overrides)?;
+    let (loaded_cfg, effective_offline) =
+        load_cwd_config_layered(overrides, trust_opts, cli_offline)?;
+    let cfg = loaded_cfg.config;
+    let fixer_client = new_llm_client(effective_offline)?;
+    let reviewer_client = new_llm_client(effective_offline)?;
     let router = polymorph_llm::RoleRouter::from_config(&cfg);
     let state = std::sync::Arc::new(tokio::sync::Mutex::new(polymorph_llm::FallbackState::new(
         std::time::Duration::from_secs(300),
@@ -1424,7 +1756,7 @@ async fn run_bench_live(
     let _guard = RemoveOnDrop(parent.clone());
     let mk_fixer = |gate: polymorph_tools::Gate, tools: Vec<String>| {
         let mut fixer = AgenticFixRunner::live_with_preamble(
-            polymorph_llm::LlmClient::with_fresh_conversation(),
+            fixer_client.clone(),
             LlmTarget::Managed {
                 router: router.clone(),
                 providers: cfg.providers.clone(),
@@ -1508,7 +1840,7 @@ async fn run_bench_live(
                     let reviewer = BusReviewer {
                         bus: bus.clone(),
                         runner: Arc::new(ReviewTurnRunner {
-                            client: polymorph_llm::LlmClient::with_fresh_conversation(),
+                            client: reviewer_client.clone(),
                             target: LlmTarget::Managed {
                                 router: router.clone(),
                                 providers: cfg.providers.clone(),
@@ -1917,8 +2249,13 @@ async fn run_plan_drive(
     max_rounds: u32,
     review_pack: std::path::PathBuf,
     plan_pack: std::path::PathBuf,
+    events_json: Option<std::path::PathBuf>,
+    ledger_path_arg: Option<std::path::PathBuf>,
+    allow_partial_exit_zero: bool,
     db: &std::path::Path,
     overrides: &polymorph_core::config::CliOverrides,
+    trust_opts: &polymorph_core::config::TrustOptions,
+    cli_offline: bool,
 ) -> anyhow::Result<()> {
     use polymorph_review::{BusReviewer, FixTurnRunner, LlmTarget, ReviewTurnRunner};
     use std::sync::Arc;
@@ -1926,20 +2263,84 @@ async fn run_plan_drive(
     // state is a hard error naming the fault, never a partial drive.
     let (title, graph, _) =
         resolve_plan_graph(db, &plan, checkpoint.as_deref(), session.as_deref(), true).await?;
-    let review_system = polymorph_review::load_pack(&review_pack)?;
-    let exec_system = polymorph_review::load_pack(&plan_pack)?;
-    let (user_path, project_path) = polymorph_core::config::default_paths();
-    let cfg = polymorph_core::config::load_with_cli(&user_path, &project_path, overrides)?;
+    let cwd = std::env::current_dir()?;
+    let (loaded_cfg, effective_offline) =
+        load_cwd_config_layered(overrides, trust_opts, cli_offline)?;
+    let cfg = loaded_cfg.config.clone();
+    let (review_system, review_prov) = polymorph_review::load_pack_with_trust(
+        &review_pack,
+        loaded_cfg.trust,
+        Some(&cwd),
+        review_pack.as_path() != std::path::Path::new(DEFAULT_REVIEW_PACK),
+    )?;
+    let (exec_system, plan_prov) = polymorph_review::load_pack_with_trust(
+        &plan_pack,
+        loaded_cfg.trust,
+        Some(&cwd),
+        plan_pack.as_path() != std::path::Path::new(DEFAULT_PLAN_PACK),
+    )?;
     let router = polymorph_llm::RoleRouter::from_config(&cfg);
+    let role_pricing = resolve_role_pricing(&cfg, &router, polymorph_core::Role::Plan);
     let state = std::sync::Arc::new(tokio::sync::Mutex::new(polymorph_llm::FallbackState::new(
         std::time::Duration::from_secs(300),
     )));
     let bus = std::sync::Arc::new(polymorph_delegate::Bus::flat());
-    let workdir = polymorph_delegate::WorkdirSpec::InPlace(std::env::current_dir()?);
+    let workdir = polymorph_delegate::WorkdirSpec::InPlace(cwd.clone());
+    let review_client = new_llm_client(effective_offline)?;
+    let plan_client = new_llm_client(effective_offline)?;
+    let run_id = uuid::Uuid::new_v4().to_string();
+    let effective_ledger_path = ledger_path_arg.or_else(|| cfg.agent.ledger_path.clone());
+    let mut ledger_writer = match effective_ledger_path.as_deref() {
+        Some(path) => {
+            let mut writer = ledger::LedgerWriter::open(path, &run_id)?;
+            let mut models = std::collections::BTreeMap::new();
+            if let Some(m) = router
+                .chain(polymorph_core::Role::Review)
+                .into_iter()
+                .next()
+            {
+                models.insert("review".to_string(), m);
+            }
+            if let Some(m) = router.chain(polymorph_core::Role::Plan).into_iter().next() {
+                models.insert("plan".to_string(), m);
+            }
+            let header = build_run_header(
+                &cwd,
+                &loaded_cfg,
+                effective_offline,
+                "text",
+                models,
+                vec![
+                    ledger::PackProvenance {
+                        role: "review".to_string(),
+                        pack: review_pack.display().to_string(),
+                        source: review_prov.source,
+                        sha256: review_prov.sha256,
+                    },
+                    ledger::PackProvenance {
+                        role: "plan".to_string(),
+                        pack: plan_pack.display().to_string(),
+                        source: plan_prov.source,
+                        sha256: plan_prov.sha256,
+                    },
+                ],
+                &serde_json::json!({
+                    "cmd": "review plan-drive",
+                    "plan": plan.display().to_string(),
+                    "out": out.display().to_string(),
+                    "max_rounds": max_rounds,
+                    "allow_partial_exit_zero": allow_partial_exit_zero,
+                }),
+            );
+            writer.append_run_header(&header)?;
+            Some(writer)
+        }
+        None => None,
+    };
     let reviewer = BusReviewer {
         bus: bus.clone(),
         runner: Arc::new(ReviewTurnRunner {
-            client: polymorph_llm::LlmClient::with_fresh_conversation(),
+            client: review_client,
             target: LlmTarget::Managed {
                 router: router.clone(),
                 providers: cfg.providers.clone(),
@@ -1956,7 +2357,7 @@ async fn run_plan_drive(
     let executor = polymorph_review::BusExecutor {
         bus,
         runner: Arc::new(FixTurnRunner {
-            client: polymorph_llm::LlmClient::with_fresh_conversation(),
+            client: plan_client,
             target: LlmTarget::Managed {
                 router,
                 providers: cfg.providers.clone(),
@@ -2006,9 +2407,60 @@ async fn run_plan_drive(
     if !rep.unfinished.is_empty() {
         println!("unfinished: {}", rep.unfinished.join(", "));
     }
+    let mut events = polymorph_review::plan_drive_events(&title, &rep);
+    let mut total_usage: Option<polymorph_core::TokenUsage> = None;
+    let mut by_role: std::collections::BTreeMap<String, polymorph_core::TokenUsage> =
+        std::collections::BTreeMap::new();
+    for t in &rep.tasks {
+        if let Some(u) = t.report.usage {
+            total_usage = Some(total_usage.map_or(u, |acc| acc.saturating_add(u)));
+        }
+        for (role, u) in &t.report.by_role {
+            by_role
+                .entry(role.clone())
+                .and_modify(|acc| acc.saturating_add_assign(*u))
+                .or_insert(*u);
+        }
+    }
+    let (cost_micros, cost_display, resolved_source) =
+        apply_plan_drive_budget_cost(&mut events, &by_role, total_usage, &role_pricing);
+    if let Some(path) = &events_json {
+        ledger::write_events_json_atomic(path, &events)?;
+    }
+    let all_ok = rep.all_succeeded();
+    if let Some(writer) = ledger_writer.as_mut() {
+        for ev in &events {
+            writer.append_drive_event(ev)?;
+        }
+        writer.append_terminal(&ledger::TerminalLedgerInfo {
+            verdict: if all_ok {
+                "passed".to_string()
+            } else {
+                "halted".to_string()
+            },
+            reason: (!all_ok).then(|| {
+                if rep.unfinished.is_empty() {
+                    "one or more tasks failed".to_string()
+                } else {
+                    format!("unfinished tasks: {}", rep.unfinished.join(", "))
+                }
+            }),
+            artifacts: vec![],
+            usage: total_usage,
+            estimated_cost_micros: cost_micros,
+            estimated_cost_usd_display: cost_display,
+            cost_source: resolved_source,
+            rollback_executed: false,
+            rollback_outcome: None,
+        })?;
+    }
     // The input is never overwritten: the updated PLAN.md goes to --out,
     // the run state to --checkpoint when given and to the session store
     // when --session names one (all explicit, all opt-in).
+    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| anyhow::anyhow!("cannot create {}: {e}", parent.display()))?;
+    }
     std::fs::write(&out, polymorph_tasks::plan::render(&title, &rep.graph))
         .map_err(|e| anyhow::anyhow!("cannot write {}: {e}", out.display()))?;
     println!("wrote {}", out.display());
@@ -2022,6 +2474,12 @@ async fn run_plan_drive(
             .map_err(|e| anyhow::anyhow!("cannot open session DB {}: {e}", db.display()))?;
         store.save_plan(sid, &rep.graph).await?;
         println!("saved plan to session {sid}");
+    }
+    if !all_ok && !allow_partial_exit_zero {
+        anyhow::bail!(
+            "plan-drive incomplete: unfinished=[{}]",
+            rep.unfinished.join(", ")
+        );
     }
     Ok(())
 }
@@ -2060,6 +2518,47 @@ struct LiveLoopParts {
     /// The proof gate: `Some` only with `--proof-request`; its last summary is
     /// emitted as a `proof` event.
     proof: Option<std::sync::Arc<polymorph_review::ProofGate>>,
+    /// LSP error gate: `Some` when `--lsp-error-gate` or `[agent] lsp_error_gate` is armed.
+    lsp_gate: Option<std::sync::Arc<polymorph_review::HarnessGate>>,
+    /// Resolved pricing and provenance for `DriveEvent::Budget`.
+    pricing: Option<polymorph_core::ModelPricing>,
+    cost_source: Option<polymorph_core::CostSource>,
+    /// Per-role pricing so dual-model drives sum microdollars accurately.
+    role_pricing: RolePricing,
+    /// Unique run identifier shared by `ledger-v1`, `receipt-v1`, and attestations.
+    run_id: String,
+    /// Effective working directory root (cwd or detached `--worktree-repo`).
+    workdir_path: std::path::PathBuf,
+    /// Pre-drive SHA-256 digests keyed by normalized relative/display path.
+    pre_digests: std::collections::BTreeMap<String, Option<String>>,
+    /// Resolved ledger JSONL path (CLI `--ledger` or trusted `[agent] ledger_path`).
+    ledger_path: Option<std::path::PathBuf>,
+    /// Optional `receipt-v1` output path.
+    receipt_out: Option<std::path::PathBuf>,
+    /// Optional SARIF 2.1.0 output path.
+    sarif_out: Option<std::path::PathBuf>,
+    /// Optional DSSE v1 / in-toto Statement v1 output path.
+    attest_out: Option<std::path::PathBuf>,
+    /// Optional Ed25519 signing key path for `--attest-out`.
+    signing_key: Option<std::path::PathBuf>,
+    /// Run header recorded before the loop begins (when `ledger_path` is set).
+    run_header: ledger::RunHeaderInfo,
+    /// Effective verify commands passed to `VerifyGateRunner`.
+    verify_cmds: Vec<String>,
+    /// Configured model identifiers recorded in `receipt-v1`.
+    models_used: Vec<String>,
+    /// SHA-256 of the run goal (`sha256:<hex>`).
+    goal_sha256: String,
+}
+
+enum DriveRunOutcome {
+    Completed {
+        report: Box<polymorph_review::LoopReport>,
+        rollback: Option<polymorph_review::RollbackReport>,
+    },
+    Interrupted {
+        rollback: Option<polymorph_review::RollbackReport>,
+    },
 }
 
 impl LiveLoopParts {
@@ -2101,62 +2600,88 @@ impl LiveLoopParts {
         .await
     }
 
-    /// [`Self::run`] under the rollback guard: a pass keeps every edit, any other outcome rolls
-    /// back (`Some` report), and so does a panic or a dropped future (the guard's drop). `cli`:
-    /// Ctrl-C drops the in-flight turn, rolls back, prints the summary and errors; with `cli:
-    /// false` the caller owns its input loop, so drop summaries go to the log only. Without a
-    /// ledger this is exactly [`Self::run`] (Ctrl-C keeps its default kill), except that a CLI
-    /// `--repo` drive catches Ctrl-C to remove its worktree.
-    async fn run_guarded(
+    /// [`Self::run`] under the rollback guard and cooperative cancellation.
+    /// A pass keeps every edit; escalation, panic, cancellation, or drop rolls
+    /// back in-place edits and removes any detached `--worktree-repo` tree.
+    async fn run_guarded_cancellable(
         &self,
         cli: bool,
-    ) -> anyhow::Result<(
-        polymorph_review::LoopReport,
-        Option<polymorph_review::RollbackReport>,
-    )> {
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> DriveRunOutcome {
         let Some(ledger) = &self.restore else {
-            // `--repo` (never a ledger: the operator's tree is untouched):
-            // Ctrl-C drops the in-flight turn and errors out, so the drive
-            // tree's guard removes it instead of the default kill leaking
-            // it.
-            if cli && self.drive_tree.is_some() {
+            if cli {
                 tokio::select! {
-                    report = self.run() => return Ok((report, None)),
-                    Ok(()) = tokio::signal::ctrl_c() => {
+                    report = self.run() => {
+                        return DriveRunOutcome::Completed { report: Box::new(report), rollback: None };
+                    }
+                    () = cancel.cancelled() => {
                         println!("INTERRUPTED (Ctrl-C)");
-                        anyhow::bail!("interrupted (Ctrl-C); --repo drive worktree discarded");
+                        return DriveRunOutcome::Interrupted { rollback: None };
+                    }
+                    Ok(()) = tokio::signal::ctrl_c() => {
+                        cancel.cancel();
+                        println!("INTERRUPTED (Ctrl-C)");
+                        return DriveRunOutcome::Interrupted { rollback: None };
                     }
                 }
             }
-            return Ok((self.run().await, None));
+            tokio::select! {
+                report = self.run() => {
+                    return DriveRunOutcome::Completed { report: Box::new(report), rollback: None };
+                }
+                () = cancel.cancelled() => {
+                    return DriveRunOutcome::Interrupted { rollback: None };
+                }
+            }
         };
         let guard = polymorph_review::RollbackGuard::new(ledger.clone());
         let guard = if cli { guard } else { guard.quiet() };
         let report = if cli {
             tokio::select! {
-                           report = self.run() => report,
-            // `Ok` only: a handler that failed to install disables the
-            // branch instead of reading as an interrupt.
-                           Ok(()) = tokio::signal::ctrl_c() => {
-                               let rollback = guard.rollback();
-                               println!("INTERRUPTED (Ctrl-C)");
-                               for line in rollback.summary_lines() {
-                                   println!("{line}");
-                               }
-                               anyhow::bail!("interrupted (Ctrl-C); in-place edits rolled back");
-                           }
-                       }
+                report = self.run() => report,
+                () = cancel.cancelled() => {
+                    let rollback = guard.rollback();
+                    println!("INTERRUPTED (Ctrl-C)");
+                    for line in rollback.summary_lines() {
+                        println!("{line}");
+                    }
+                    return DriveRunOutcome::Interrupted { rollback: Some(rollback) };
+                }
+                // `Ok` only: a handler that failed to install disables the
+                // branch instead of reading as an interrupt.
+                Ok(()) = tokio::signal::ctrl_c() => {
+                    cancel.cancel();
+                    let rollback = guard.rollback();
+                    println!("INTERRUPTED (Ctrl-C)");
+                    for line in rollback.summary_lines() {
+                        println!("{line}");
+                    }
+                    return DriveRunOutcome::Interrupted { rollback: Some(rollback) };
+                }
+            }
         } else {
-            self.run().await
+            tokio::select! {
+                report = self.run() => report,
+                () = cancel.cancelled() => {
+                    let rollback = guard.rollback();
+                    return DriveRunOutcome::Interrupted { rollback: Some(rollback) };
+                }
+            }
         };
         match report.outcome {
             polymorph_review::Outcome::Passed { .. } => {
                 guard.commit();
-                Ok((report, None))
+                DriveRunOutcome::Completed {
+                    report: Box::new(report),
+                    rollback: None,
+                }
             }
             polymorph_review::Outcome::Escalated { .. } => {
                 let rollback = guard.rollback();
-                Ok((report, Some(rollback)))
+                DriveRunOutcome::Completed {
+                    report: Box::new(report),
+                    rollback: Some(rollback),
+                }
             }
         }
     }
@@ -2217,13 +2742,628 @@ fn resolve_on_fail(
     })
 }
 
+fn parse_edit_format(raw: &str) -> Result<polymorph_core::config::EditFormat, String> {
+    match raw.trim() {
+        "auto" => Ok(polymorph_core::config::EditFormat::Auto),
+        "hashline" => Ok(polymorph_core::config::EditFormat::Hashline),
+        "str_replace" => Ok(polymorph_core::config::EditFormat::StrReplace),
+        other => Err(format!(
+            "edit format must be \"auto\", \"hashline\", or \"str_replace\" (got {other:?})"
+        )),
+    }
+}
+
+fn apply_drive_spec_file(args: &mut ReviewRunArgs) -> anyhow::Result<()> {
+    let Some(spec_path) = args.drive_spec_file.clone() else {
+        return Ok(());
+    };
+    let raw = std::fs::read_to_string(&spec_path).map_err(|e| {
+        anyhow::anyhow!("cannot read --drive-spec-file {}: {e}", spec_path.display())
+    })?;
+    let spec: polymorph_mcp::DriveSpecFile = serde_json::from_str(&raw).map_err(|e| {
+        anyhow::anyhow!(
+            "--drive-spec-file {} is not valid JSON: {e}",
+            spec_path.display()
+        )
+    })?;
+
+    args.goal = Some(spec.goal);
+    if spec.artifact_files.len() == 1 && spec.diff_base.is_none() {
+        args.artifact_file = Some(std::path::PathBuf::from(&spec.artifact_files[0]));
+        args.artifact_files.clear();
+    } else {
+        args.artifact_file = None;
+        args.artifact_files = spec.artifact_files;
+    }
+    args.diff = spec.diff_base;
+    args.criteria = spec.criteria.unwrap_or_default();
+    args.verify_cmd = spec.verify_cmds;
+    args.mode = spec.mode;
+    args.max_rounds = spec.max_rounds;
+    if let Some(v) = spec.lsp_error_gate {
+        args.lsp_error_gate = v;
+    }
+    if let Some(v) = spec.reviewer_tools {
+        args.reviewer_tools = v;
+    }
+    args.proof_request = spec.proof_request.map(std::path::PathBuf::from);
+    if let Some(fmt) = spec.edit_format {
+        args.edit_format = Some(parse_edit_format(&fmt).map_err(|e| anyhow::anyhow!("{e}"))?);
+    }
+    if let Some(v) = spec.protect_tests {
+        args.protect_tests = v;
+    }
+    if spec.isolated_worktree && args.repo.is_none() {
+        args.repo = Some(std::env::current_dir()?);
+    }
+    if spec.no_verify_cmds {
+        args.no_verify_cmds = true;
+        args.verify_cmd.clear();
+    }
+    Ok(())
+}
+
+/// Resolve effective verify commands, allowing `--no-verify-cmds` to suppress
+/// both CLI flags and config-defined `[agent] verify_cmds`.
+fn resolve_verify_cmds(
+    no_verify_cmds: bool,
+    flag_cmds: &[String],
+    cfg_cmds: &[String],
+) -> Vec<String> {
+    if no_verify_cmds {
+        Vec::new()
+    } else if flag_cmds.is_empty() {
+        cfg_cmds.to_vec()
+    } else {
+        flag_cmds.to_vec()
+    }
+}
+
+/// Return `true` when `model` resolves to a local Ollama adapter or a keyless
+/// loopback provider endpoint.
+fn is_local_backend(model: &str, providers: &[polymorph_core::config::ProviderEntry]) -> bool {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let provider_prefix = trimmed.split_once("::").map(|(p, _)| p.trim());
+    if provider_prefix.is_some_and(|p| p.eq_ignore_ascii_case("ollama")) {
+        return true;
+    }
+    let entry = polymorph_llm::find_provider_for_model(providers, trimmed).or_else(|| {
+        let prefix = provider_prefix?;
+        providers.iter().find(|p| p.id.eq_ignore_ascii_case(prefix))
+    });
+    if let Some(entry) = entry {
+        if entry.id.eq_ignore_ascii_case("ollama") {
+            return true;
+        }
+        let has_key = entry
+            .api_key_env
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || entry.api_key_envs.iter().any(|s| !s.trim().is_empty())
+            || entry
+                .api_key_cmd
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+        if !has_key && !entry.base_url.trim().is_empty() {
+            if let Ok(url) = reqwest::Url::parse(entry.base_url.trim()) {
+                if polymorph_core::config::is_loopback_url(&url) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_ais_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("ais"))
+}
+
+fn is_harness_rel_path(rel: &std::path::Path) -> bool {
+    rel == std::path::Path::new(polymorph_delegate::WORKTREE_MARKER)
+        || rel
+            .components()
+            .any(|c| c.as_os_str() == polymorph_tools::fs::HARNESS_DIR)
+}
+
+/// Extract member paths from the manifest lines of a rendered diff-mode
+/// `ArtifactSet`.
+fn manifest_paths_from_rendered_set(rendered_text: &str) -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::new();
+    for line in rendered_text.lines().skip(1) {
+        if let Some(rest) = line.strip_prefix("- ") {
+            if let Some((path_part, _status)) = rest.rsplit_once(": ") {
+                let p = path_part.trim();
+                if !p.is_empty() {
+                    paths.push(std::path::PathBuf::from(p));
+                }
+            }
+        } else {
+            break;
+        }
+    }
+    paths
+}
+
+/// List non-`.ais` tracked files inside `workdir_root` using `git_safe` with
+/// untrusted repository posture.
+fn tracked_non_ais_files(workdir_root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let out = polymorph_core::git_safe::run_git_std(
+        Some(workdir_root),
+        &["ls-files", "-z"],
+        false,
+        &polymorph_core::env_scrub::EnvScrubPolicy::default(),
+        std::time::Duration::from_secs(10),
+        polymorph_core::proc_tree::OutputLimit::default(),
+    );
+    let Ok(output) = out else {
+        return Vec::new();
+    };
+    if !output.status.is_some_and(|s| s.success()) {
+        return Vec::new();
+    }
+    output
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|entry| !entry.is_empty())
+        .filter_map(|entry| {
+            let s = String::from_utf8_lossy(entry);
+            let p = std::path::PathBuf::from(s.as_ref());
+            if is_harness_rel_path(&p) || is_ais_path(&p) {
+                None
+            } else {
+                Some(p)
+            }
+        })
+        .collect()
+}
+
+/// Resolve the target artifact file list used by `ProofGate` to compute an
+/// honest trust tier (ensuring companion `.ais` models over non-`.ais` globs
+/// or `--diff` targets report `modelled` rather than `formal_deductive`).
+fn resolve_proof_target_artifacts(
+    workdir_root: &std::path::Path,
+    artifact_file: Option<&std::path::Path>,
+    artifact_set: Option<&polymorph_review::ArtifactSet>,
+    rendered_text: Option<&str>,
+) -> Vec<std::path::PathBuf> {
+    let mut targets: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(p) = artifact_file {
+        targets.push(p.to_path_buf());
+    }
+    if let Some(set) = artifact_set {
+        for raw in &set.declared {
+            let has_glob = raw.contains(['*', '?', '[', '{']);
+            if has_glob && !workdir_root.join(raw).exists() {
+                if let Ok(hits) = polymorph_tools::fs::glob_relative(raw, workdir_root) {
+                    for hit in hits {
+                        targets.push(std::path::PathBuf::from(hit));
+                    }
+                }
+                if !raw.to_ascii_lowercase().ends_with(".ais") {
+                    targets.push(std::path::PathBuf::from(raw));
+                }
+            } else {
+                targets.push(std::path::PathBuf::from(raw));
+            }
+        }
+        if set.diff_base.is_some() {
+            if let Some(text) = rendered_text {
+                targets.extend(manifest_paths_from_rendered_set(text));
+            }
+            let has_non_ais = targets.iter().any(|p| !is_ais_path(p));
+            if !has_non_ais {
+                targets.extend(tracked_non_ais_files(workdir_root));
+            }
+        }
+    }
+    targets
+}
+
 /// Build reviewer + executor + loop config from `ReviewRunArgs` (the
 /// wiring half of the old `run_review_live`; the run/print half stays
 /// with the callers).
+const DEFAULT_REVIEW_PACK: &str = "prompts/muse/muse-spark-1.3/review.md";
+const DEFAULT_EXEC_PACK: &str = "prompts/glm/glm-5.3/act.md";
+const DEFAULT_PLAN_PACK: &str = "prompts/glm/glm-5.3/plan.md";
+
+#[derive(Debug, Clone, Default)]
+struct RolePricing {
+    exec: Option<(polymorph_core::ModelPricing, polymorph_core::CostSource)>,
+    review: Option<(polymorph_core::ModelPricing, polymorph_core::CostSource)>,
+    advisor: Option<(polymorph_core::ModelPricing, polymorph_core::CostSource)>,
+}
+
+impl RolePricing {
+    fn single_fallback(
+        &self,
+    ) -> (
+        Option<polymorph_core::ModelPricing>,
+        Option<polymorph_core::CostSource>,
+    ) {
+        match (&self.exec, &self.review) {
+            (Some((ep, es)), Some((rp, rs))) if ep == rp && es == rs => (Some(*ep), Some(*es)),
+            (Some((ep, es)), None) => (Some(*ep), Some(*es)),
+            (None, Some((rp, rs))) => (Some(*rp), Some(*rs)),
+            (None, None) => (None, None),
+            _ => (None, Some(polymorph_core::CostSource::Unpriced)),
+        }
+    }
+}
+
+fn resolve_role_pricing_with_catalog(
+    catalog: &polymorph_llm::catalog::Catalog,
+    providers: &[polymorph_core::config::ProviderEntry],
+    router: &polymorph_llm::RoleRouter,
+    exec_role: polymorph_core::Role,
+) -> RolePricing {
+    let lookup = |role: polymorph_core::Role| {
+        let model = router.chain(role).into_iter().next().unwrap_or_default();
+        (!model.is_empty())
+            .then(|| polymorph_llm::catalog::resolve_pricing(catalog, providers, &model))
+    };
+    RolePricing {
+        exec: lookup(exec_role),
+        review: lookup(polymorph_core::Role::Review),
+        advisor: lookup(polymorph_core::Role::Advisor),
+    }
+}
+
+fn resolve_role_pricing(
+    cfg: &polymorph_core::config::PolymorphConfig,
+    router: &polymorph_llm::RoleRouter,
+    exec_role: polymorph_core::Role,
+) -> RolePricing {
+    let Ok(catalog) = polymorph_llm::catalog::Catalog::load(Some(&catalog_cache_path()))
+        .or_else(|_| polymorph_llm::catalog::Catalog::load(None))
+    else {
+        return RolePricing::default();
+    };
+    resolve_role_pricing_with_catalog(&catalog, &cfg.providers, router, exec_role)
+}
+
+fn resolve_role_usage_cost(
+    by_role: &std::collections::BTreeMap<String, polymorph_core::TokenUsage>,
+    total_usage: Option<polymorph_core::TokenUsage>,
+    role_pricing: &RolePricing,
+    fallback_pricing: Option<&polymorph_core::ModelPricing>,
+    fallback_source: Option<polymorph_core::CostSource>,
+) -> (
+    Option<u64>,
+    Option<String>,
+    Option<polymorph_core::CostSource>,
+) {
+    if by_role.is_empty() || total_usage.is_none() {
+        return resolve_usage_cost(total_usage, fallback_pricing, fallback_source);
+    }
+    let mut total_micros: u64 = 0;
+    let mut saw_any = false;
+    let mut saw_catalog = false;
+    let mut saw_override = false;
+    let mut saw_local = false;
+
+    for (role_key, usage) in by_role {
+        if usage.total() == 0 {
+            continue;
+        }
+        let resolved = match role_key.as_str() {
+            "review" => role_pricing.review.as_ref(),
+            "fix" | "act" | "plan" => role_pricing.exec.as_ref(),
+            "advisor" => role_pricing.advisor.as_ref(),
+            _ => None,
+        };
+        let Some((pricing, source)) = resolved else {
+            return (None, None, Some(polymorph_core::CostSource::Unpriced));
+        };
+        saw_any = true;
+        match source {
+            polymorph_core::CostSource::LocalZero => {
+                saw_local = true;
+            }
+            polymorph_core::CostSource::Unpriced => {
+                return (None, None, Some(polymorph_core::CostSource::Unpriced));
+            }
+            polymorph_core::CostSource::Catalog => {
+                let Some(m) = pricing.estimate_cost_micros(usage) else {
+                    return (None, None, Some(polymorph_core::CostSource::Unpriced));
+                };
+                total_micros = total_micros.saturating_add(m);
+                saw_catalog = true;
+            }
+            polymorph_core::CostSource::ProviderOverride => {
+                let Some(m) = pricing.estimate_cost_micros(usage) else {
+                    return (None, None, Some(polymorph_core::CostSource::Unpriced));
+                };
+                total_micros = total_micros.saturating_add(m);
+                saw_override = true;
+            }
+        }
+    }
+
+    if !saw_any {
+        return resolve_usage_cost(total_usage, fallback_pricing, fallback_source);
+    }
+    let source = if saw_override {
+        polymorph_core::CostSource::ProviderOverride
+    } else if saw_catalog {
+        polymorph_core::CostSource::Catalog
+    } else if saw_local {
+        polymorph_core::CostSource::LocalZero
+    } else {
+        polymorph_core::CostSource::Unpriced
+    };
+    (
+        Some(total_micros),
+        Some(polymorph_core::format_usd_display(total_micros)),
+        Some(source),
+    )
+}
+
+fn apply_plan_drive_budget_cost(
+    events: &mut [polymorph_drive::DriveEvent],
+    by_role: &std::collections::BTreeMap<String, polymorph_core::TokenUsage>,
+    total_usage: Option<polymorph_core::TokenUsage>,
+    role_pricing: &RolePricing,
+) -> (
+    Option<u64>,
+    Option<String>,
+    Option<polymorph_core::CostSource>,
+) {
+    let (fallback_pricing, fallback_source) = role_pricing.single_fallback();
+    let (cost_micros, cost_display, resolved_source) = resolve_role_usage_cost(
+        by_role,
+        total_usage,
+        role_pricing,
+        fallback_pricing.as_ref(),
+        fallback_source,
+    );
+    for ev in events {
+        if let polymorph_drive::DriveEvent::Budget {
+            estimated_cost_micros,
+            estimated_cost_usd_display,
+            cost_source: ev_source,
+            ..
+        } = ev
+        {
+            *estimated_cost_micros = cost_micros;
+            *estimated_cost_usd_display = cost_display.clone();
+            *ev_source = resolved_source;
+        }
+    }
+    (cost_micros, cost_display, resolved_source)
+}
+
+fn format_config_show(loaded: &polymorph_core::config::LoadedConfig) -> anyhow::Result<String> {
+    let rendered = toml::to_string(&loaded.config)
+        .map_err(|e| anyhow::anyhow!("cannot render config: {e}"))?;
+    let stripped = if loaded.stripped_keys.is_empty() {
+        "none".to_string()
+    } else {
+        loaded.stripped_keys.join(", ")
+    };
+    let policy_digest = loaded.policy_digest.as_deref().unwrap_or("none");
+    Ok(format!(
+        "# trust = {:?}\n# config_sha256 = {}\n# stripped_keys = {stripped}\n# policy_digest = {policy_digest}\n{rendered}",
+        loaded.trust, loaded.config_sha256
+    ))
+}
+
+fn resolve_usage_cost(
+    usage: Option<polymorph_core::TokenUsage>,
+    pricing: Option<&polymorph_core::ModelPricing>,
+    cost_source: Option<polymorph_core::CostSource>,
+) -> (
+    Option<u64>,
+    Option<String>,
+    Option<polymorph_core::CostSource>,
+) {
+    match cost_source {
+        Some(polymorph_core::CostSource::LocalZero) => (
+            Some(0),
+            Some(polymorph_core::format_usd_display(0)),
+            Some(polymorph_core::CostSource::LocalZero),
+        ),
+        Some(polymorph_core::CostSource::Unpriced) => {
+            (None, None, Some(polymorph_core::CostSource::Unpriced))
+        }
+        _ => match (usage, pricing) {
+            (Some(u), Some(p)) => match p.estimate_cost_micros(&u) {
+                Some(micros) => (
+                    Some(micros),
+                    Some(polymorph_core::format_usd_display(micros)),
+                    cost_source.or(Some(polymorph_core::CostSource::Catalog)),
+                ),
+                None => (None, None, Some(polymorph_core::CostSource::Unpriced)),
+            },
+            _ => (None, None, cost_source),
+        },
+    }
+}
+
+fn hash_file_opt(path: &std::path::Path) -> Option<String> {
+    polymorph_core::config::hash_file_sha256(path).ok()
+}
+
+fn normalize_artifact_key(workdir_root: &std::path::Path, path: &std::path::Path) -> String {
+    let rel = path.strip_prefix(workdir_root).unwrap_or(path);
+    rel.to_string_lossy().replace('\\', "/")
+}
+
+fn collect_artifact_digests(
+    workdir_root: &std::path::Path,
+    paths: &[std::path::PathBuf],
+) -> std::collections::BTreeMap<String, Option<String>> {
+    let mut out = std::collections::BTreeMap::new();
+    for path in paths {
+        let abs = if path.is_absolute() {
+            path.clone()
+        } else {
+            workdir_root.join(path)
+        };
+        let key = normalize_artifact_key(workdir_root, &abs);
+        out.entry(key).or_insert_with(|| hash_file_opt(&abs));
+    }
+    out
+}
+
+fn build_artifact_pairs(
+    workdir_root: &std::path::Path,
+    pre: &std::collections::BTreeMap<String, Option<String>>,
+    extra_paths: &[std::path::PathBuf],
+) -> Vec<ledger::ArtifactDigest> {
+    let mut keys: std::collections::BTreeSet<String> = pre.keys().cloned().collect();
+    for p in extra_paths {
+        let abs = if p.is_absolute() {
+            p.clone()
+        } else {
+            workdir_root.join(p)
+        };
+        keys.insert(normalize_artifact_key(workdir_root, &abs));
+    }
+    keys.into_iter()
+        .map(|key| {
+            let abs = if std::path::Path::new(&key).is_absolute() {
+                std::path::PathBuf::from(&key)
+            } else {
+                workdir_root.join(&key)
+            };
+            ledger::ArtifactDigest {
+                pre_sha256: pre.get(&key).cloned().flatten(),
+                post_sha256: hash_file_opt(&abs),
+                path: key,
+            }
+        })
+        .collect()
+}
+
+fn read_git_head_and_dirty(workdir_root: &std::path::Path, repo_trusted: bool) -> (String, String) {
+    let env_policy = polymorph_core::env_scrub::EnvScrubPolicy::default();
+    let timeout = std::time::Duration::from_secs(5);
+    let limit = polymorph_core::proc_tree::OutputLimit::default();
+    let head = polymorph_core::git_safe::run_git_std(
+        Some(workdir_root),
+        &["rev-parse", "HEAD"],
+        repo_trusted,
+        &env_policy,
+        timeout,
+        limit,
+    )
+    .ok()
+    .filter(|o| o.status.is_some_and(|s| s.success()))
+    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    .filter(|s| !s.is_empty())
+    .unwrap_or_else(|| "none".to_string());
+    let dirty = polymorph_core::git_safe::run_git_std(
+        Some(workdir_root),
+        &["status", "--porcelain"],
+        repo_trusted,
+        &env_policy,
+        timeout,
+        limit,
+    )
+    .ok()
+    .filter(|o| o.status.is_some_and(|s| s.success()))
+    .map(|o| polymorph_core::config::sha256_prefixed(&o.stdout))
+    .unwrap_or_else(|| polymorph_core::config::sha256_prefixed(b""));
+    (head, dirty)
+}
+
+fn current_binary_sha256() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| polymorph_core::config::hash_file_sha256(&exe).ok())
+        .unwrap_or_else(|| polymorph_core::config::sha256_prefixed(b"unknown"))
+}
+
+fn build_run_header(
+    workdir_root: &std::path::Path,
+    loaded_cfg: &polymorph_core::config::LoadedConfig,
+    offline: bool,
+    edit_format: &str,
+    models: std::collections::BTreeMap<String, String>,
+    pack_provenance: Vec<ledger::PackProvenance>,
+    cli_flags_summary: &serde_json::Value,
+) -> ledger::RunHeaderInfo {
+    let config_trusted = matches!(
+        loaded_cfg.trust,
+        polymorph_core::config::ProjectConfigTrust::TrustedByRecord
+            | polymorph_core::config::ProjectConfigTrust::TrustedByCliFlag
+    );
+    let (git_head_sha, git_dirty_digest) = read_git_head_and_dirty(workdir_root, config_trusted);
+    let cli_flags_sha256 =
+        polymorph_core::config::sha256_prefixed(&ledger::canonical_json_bytes(cli_flags_summary));
+    ledger::RunHeaderInfo {
+        polymorph_version: env!("CARGO_PKG_VERSION").to_string(),
+        binary_sha256: current_binary_sha256(),
+        git_head_sha,
+        git_dirty_digest,
+        config_sha256: loaded_cfg.config_sha256.clone(),
+        config_trusted,
+        policy_digest: loaded_cfg.policy_digest.clone().unwrap_or_default(),
+        cli_flags_sha256,
+        pack_provenance,
+        offline,
+        edit_format: edit_format.to_string(),
+        models,
+    }
+}
+
+fn edit_format_label(fmt: polymorph_core::config::EditFormat) -> &'static str {
+    match fmt {
+        polymorph_core::config::EditFormat::Auto => "auto",
+        polymorph_core::config::EditFormat::Hashline => "hashline",
+        polymorph_core::config::EditFormat::StrReplace => "str_replace",
+    }
+}
+
+fn resolve_output_abs(path: &std::path::Path) -> anyhow::Result<std::path::PathBuf> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        Ok(std::env::current_dir()?.join(path))
+    }
+}
+
+#[cfg(test)]
 async fn prepare_live_loop(
     args: &ReviewRunArgs,
     overrides: &polymorph_core::config::CliOverrides,
     entry: LoopEntry<'_>,
+) -> anyhow::Result<LiveLoopParts> {
+    prepare_live_loop_with_context(
+        args,
+        overrides,
+        &polymorph_core::config::TrustOptions::default(),
+        false,
+        entry,
+    )
+    .await
+}
+
+async fn prepare_live_loop_with_context(
+    args: &ReviewRunArgs,
+    overrides: &polymorph_core::config::CliOverrides,
+    trust_opts: &polymorph_core::config::TrustOptions,
+    cli_offline: bool,
+    entry: LoopEntry<'_>,
+) -> anyhow::Result<LiveLoopParts> {
+    let paths = polymorph_core::config::ConfigPaths::default_for_cwd();
+    prepare_live_loop_with_config_paths(args, overrides, trust_opts, cli_offline, entry, &paths)
+        .await
+}
+
+async fn prepare_live_loop_with_config_paths(
+    args: &ReviewRunArgs,
+    overrides: &polymorph_core::config::CliOverrides,
+    trust_opts: &polymorph_core::config::TrustOptions,
+    cli_offline: bool,
+    entry: LoopEntry<'_>,
+    config_paths: &polymorph_core::config::ConfigPaths,
 ) -> anyhow::Result<LiveLoopParts> {
     use polymorph_review::{
         AgenticFixRunner, BusExecutor, BusReviewer, FixTurnRunner, LlmTarget, ReviewTurnRunner,
@@ -2238,6 +3378,7 @@ async fn prepare_live_loop(
         mode,
         scope,
         repo,
+        drive_spec_file: _,
         review_pack,
         exec_pack,
         plan_pack,
@@ -2251,7 +3392,21 @@ async fn prepare_live_loop(
         verify_timeout_secs,
         no_create_seed,
         on_fail,
+        edit_format,
+        protect_tests,
+        allow_harness_edits,
+        allow_gitignore_edit,
+        receipt_out,
+        ledger: ledger_arg,
+        sarif_out,
+        attest_out,
+        signing_key,
+        no_verify_cmds,
+        lock_held_by_parent: _,
     } = args;
+    let goal = goal
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("--goal or --drive-spec-file is required"))?;
     let mode = polymorph_review::LoopMode::parse(mode)
         .ok_or_else(|| anyhow::anyhow!("unknown mode {mode:?} (plan|act)"))?;
     // `--artifact-files` / `--diff` grade a set (with `--artifact-file` as its first member);
@@ -2276,44 +3431,86 @@ async fn prepare_live_loop(
         None => None,
         Some(repo) => Some(open_drive_tree(repo, &wt_parent).await?),
     };
-    let (artifact_file, artifact_set) = match &drive_tree {
-        None => (artifact_file.cloned(), artifact_set),
-        Some(tree) => rebase_on_drive_tree(tree, artifact_file, artifact_set)?,
-    };
-    let artifact = match &artifact_file {
-        None => String::new(),
-        Some(path) => {
-            let full = match &drive_tree {
-                Some(tree) => tree.path().join(path),
-                None => path.clone(),
-            };
-            match std::fs::read_to_string(full.as_path()) {
-                Ok(s) => s,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-                Err(e) => anyhow::bail!("cannot read {}: {e}", full.display()),
-            }
+    let (artifact_file, artifact_set, rebased_proof_request) = match &drive_tree {
+        None => (artifact_file.cloned(), artifact_set, proof_request.clone()),
+        Some(tree) => {
+            rebase_on_drive_tree(tree, artifact_file, artifact_set, proof_request.as_ref())?
         }
     };
-    let review_system = polymorph_review::load_pack(review_pack)?;
-    // Executor system is mode-routed: act rewrites artifacts, plan rewrites
-    // plan documents (PLAN.md convention — G owns the artifact, F owns loop).
-    let exec_pack_path = match mode {
-        polymorph_review::LoopMode::Act => exec_pack,
-        polymorph_review::LoopMode::Plan => plan_pack,
+    // Every child works in place: the cwd, or the `--repo` drive tree.
+    let workdir_path = match &drive_tree {
+        Some(tree) => tree.path().to_path_buf(),
+        None => std::env::current_dir()?,
     };
-    let exec_system = polymorph_review::load_pack(exec_pack_path)?;
-    let (user_path, project_path) = polymorph_core::config::default_paths();
-    let cfg = polymorph_core::config::load_with_cli(&user_path, &project_path, overrides)?;
+    let workdir_root = workdir_path.as_path();
+    let workdir = polymorph_delegate::WorkdirSpec::InPlace(workdir_path.clone());
+
+    // Confine all operator-supplied artifact and proof-request paths within
+    // `workdir_root` before reading any file from disk or invoking git.
+    let contained_artifact_file = match &artifact_file {
+        None => None,
+        Some(path) => Some(
+            polymorph_core::path_guard::contain_within(workdir_root, path)
+                .map_err(|e| anyhow::anyhow!("--artifact-file {} rejected: {e}", path.display()))?,
+        ),
+    };
+    if let Some(set) = &artifact_set {
+        let has_leading_artifact_file = args.artifact_file.is_some();
+        for (i, entry) in set.declared.iter().enumerate() {
+            let label = if has_leading_artifact_file && i == 0 {
+                "--artifact-file".to_string()
+            } else {
+                let idx = i - usize::from(has_leading_artifact_file);
+                format!("--artifact-files[{idx}]")
+            };
+            polymorph_mcp::validate_artifact_entry(workdir_root, entry)
+                .map_err(|e| anyhow::anyhow!("{label} {e}"))?;
+        }
+    }
+    let contained_proof_request = match &rebased_proof_request {
+        None => None,
+        Some(path) => Some(
+            polymorph_core::path_guard::contain_within(workdir_root, path)
+                .map_err(|e| anyhow::anyhow!("--proof-request {} rejected: {e}", path.display()))?,
+        ),
+    };
+
+    let artifact = match &contained_artifact_file {
+        None => String::new(),
+        Some(full) => match std::fs::read_to_string(full.as_path()) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => anyhow::bail!("cannot read {}: {e}", full.display()),
+        },
+    };
+    let (loaded_cfg, effective_offline) =
+        load_config_layered(config_paths, overrides, trust_opts, cli_offline)?;
+    let cfg = loaded_cfg.config.clone();
     let router = polymorph_llm::RoleRouter::from_config(&cfg);
+    let role_pricing = resolve_role_pricing(&cfg, &router, mode.executor_role());
+    let (pricing, cost_source) = role_pricing.single_fallback();
     let state = std::sync::Arc::new(tokio::sync::Mutex::new(polymorph_llm::FallbackState::new(
         std::time::Duration::from_secs(300),
     )));
     let bus = std::sync::Arc::new(polymorph_delegate::Bus::flat());
-    // Every child works in place: the cwd, or the `--repo` drive tree.
-    let workdir = polymorph_delegate::WorkdirSpec::InPlace(match &drive_tree {
-        Some(tree) => tree.path().to_path_buf(),
-        None => std::env::current_dir()?,
-    });
+    let (review_system, review_prov) = polymorph_review::load_pack_with_trust(
+        review_pack,
+        loaded_cfg.trust,
+        Some(workdir_root),
+        review_pack.as_path() != std::path::Path::new(DEFAULT_REVIEW_PACK),
+    )?;
+    // Executor system is mode-routed: act rewrites artifacts, plan rewrites
+    // plan documents (PLAN.md convention — G owns the artifact, F owns loop).
+    let (exec_pack_path, default_exec_pack) = match mode {
+        polymorph_review::LoopMode::Act => (exec_pack, DEFAULT_EXEC_PACK),
+        polymorph_review::LoopMode::Plan => (plan_pack, DEFAULT_PLAN_PACK),
+    };
+    let (exec_system, exec_prov) = polymorph_review::load_pack_with_trust(
+        exec_pack_path,
+        loaded_cfg.trust,
+        Some(workdir_root),
+        exec_pack_path.as_path() != std::path::Path::new(default_exec_pack),
+    )?;
     // LSP error gate: flag or `[agent]` toggle, fixer-side record + reviewer-side veto. Only
     // `--tools` fixers consult LSP, so without it the gate would never fire — say so instead of
     // arming it.
@@ -2327,57 +3524,81 @@ async fn prepare_live_loop(
     } else {
         None
     };
+    // The set's first rendering is the round-1 artifact; git and glob faults refuse the run here,
+    // before any spend. Rendered ahead of ProofGate so target_artifacts reflects expanded globs
+    // and `--diff` discoveries honestly.
+    let (artifact, set_seed, rendered_set_text) = match (&artifact_set, &workdir) {
+        (Some(set), polymorph_delegate::WorkdirSpec::InPlace(dir)) => {
+            let rendered = set.render(dir)?;
+            if let Some(g) = rendered.empty_globs.first() {
+                anyhow::bail!(
+                    "--artifact-files glob {g:?} matched no file under {}",
+                    dir.display()
+                );
+            }
+            if !*tools && *max_rounds > 1 {
+                tracing::warn!(
+                    "artifact set review grades files on disk; a text-only fixer (no --tools) cannot change them"
+                );
+            }
+            let text = rendered.text.clone();
+            (text.clone(), rendered.create_seed(), Some(text))
+        }
+        _ => (artifact, None, None),
+    };
     // Proof gate (AIS): the highest deterministic gate. Arming it without a
     // runnable checker is worse than not arming it, so resolution happens here,
     // before any spend, and fails the drive naming the fault.
     let mut proof_gate: Option<Arc<polymorph_review::ProofGate>> = None;
     let mut proof_gate_seed: Option<Arc<polymorph_review::HarnessGate>> = None;
-    if let Some(path) = proof_request {
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| anyhow::anyhow!("--proof-request {}: {e}", path.display()))?;
+    if let (Some(raw_path), Some(contained_path)) = (proof_request, &contained_proof_request) {
+        let text = std::fs::read_to_string(contained_path)
+            .map_err(|e| anyhow::anyhow!("--proof-request {}: {e}", raw_path.display()))?;
         let request: polymorph_ais::types::Request = serde_json::from_str(&text).map_err(|e| {
-            anyhow::anyhow!("--proof-request {} is not AIS JSON: {e}", path.display())
+            anyhow::anyhow!(
+                "--proof-request {} is not AIS JSON: {e}",
+                raw_path.display()
+            )
         })?;
         request
             .validate()
             .map_err(|e| anyhow::anyhow!("--proof-request: {e}"))?;
-        let spec = match std::env::var("POLYMORPH_AIS_SOLVER") {
-            Ok(line) if !line.trim().is_empty() => {
-                polymorph_ais::solver::SolverSpec::from_command_line(
-                    &line,
-                    std::time::Duration::from_secs(request.budget.solver_timeout_s.max(1)),
-                )
-                .map_err(|e| anyhow::anyhow!("POLYMORPH_AIS_SOLVER: {e}"))?
-            }
-            _ => polymorph_ais::solver::SolverSpec::z3(std::time::Duration::from_secs(
-                request.budget.solver_timeout_s.max(1),
-            )),
-        };
-        let checker = polymorph_ais::solver::Checker::resolve(spec)
-            .map_err(|e| anyhow::anyhow!("proof gate cannot arm: {e}"))?;
+        let desc = polymorph_ais::backend::BackendRegistry::resolve(
+            &request.source.language,
+            &request.backend.name,
+        )
+        .map_err(|e| anyhow::anyhow!("proof gate cannot arm: {e}"))?;
+        let timeout = std::time::Duration::from_secs(request.budget.solver_timeout_s.max(1));
+        let solver_override = proof::solver_override_from_env(timeout)?;
+        let target_artifacts = resolve_proof_target_artifacts(
+            workdir_root,
+            artifact_file.as_deref(),
+            artifact_set.as_ref(),
+            rendered_set_text.as_deref(),
+        );
         // Unproved until proven: a round-1 PASS with no proof run must not stand.
         let seed = vec![polymorph_core::Finding {
             severity: polymorph_core::Severity::P1,
-            file: polymorph_review::proof_gate::PROOF_FINDING_FILE.to_string(),
+            file: format!("proof-gate:{}", desc.id),
             line: None,
-            issue: "Proof gate (harness-observed): no proof evidence this drive: the declared AIS unit has not been checked yet; a passing verdict requires a discharged obligation set"
+            issue: "Proof gate (harness-observed): no proof evidence this drive: the declared unit has not been checked yet; a passing verdict requires a discharged obligation set"
                 .to_string(),
             proposed_fix: "The fix turn runs the proof gate automatically; re-submit once it has."
                 .into(),
         }];
         proof_gate_seed = Some(Arc::new(polymorph_review::HarnessGate::with_seed(seed)));
-        proof_gate = Some(Arc::new(polymorph_review::ProofGate::new(
-            request, checker, 6,
-        )));
+        proof_gate = Some(Arc::new(
+            polymorph_review::ProofGate::from_request(request, solver_override, 6)
+                .with_target_artifacts(target_artifacts)
+                .with_diff_mode(diff.is_some()),
+        ));
     }
 
-    // Verify-command gate: a non-empty flag list replaces the `[agent]` list. Blank commands and a
-    // zero timeout bail pre-spend (`cmd /C ""` would "pass" while verifying nothing).
-    let verify_cmds = if verify_cmd.is_empty() {
-        cfg.agent.verify_cmds.clone()
-    } else {
-        verify_cmd.clone()
-    };
+    // Verify-command gate: `--no-verify-cmds` suppresses both CLI flags and
+    // `[agent] verify_cmds`. Otherwise a non-empty flag list replaces config.
+    // Blank commands and a zero timeout bail pre-spend (`cmd /C ""` would
+    // "pass" while verifying nothing).
+    let verify_cmds = resolve_verify_cmds(*no_verify_cmds, verify_cmd, &cfg.agent.verify_cmds);
     if let Some(i) = verify_cmds.iter().position(|c| c.trim().is_empty()) {
         anyhow::bail!("verify command #{} is empty", i + 1);
     }
@@ -2398,26 +3619,6 @@ async fn prepare_live_loop(
     if reviewer_tools && cfg.agent.reviewer_tool_rounds == 0 {
         anyhow::bail!("[agent] reviewer_tool_rounds must be at least 1");
     }
-    // The set's first rendering is the round-1 artifact; git and glob faults refuse the run here,
-    // before any spend.
-    let (artifact, set_seed) = match (&artifact_set, &workdir) {
-        (Some(set), polymorph_delegate::WorkdirSpec::InPlace(dir)) => {
-            let rendered = set.render(dir)?;
-            if let Some(g) = rendered.empty_globs.first() {
-                anyhow::bail!(
-                    "--artifact-files glob {g:?} matched no file under {}",
-                    dir.display()
-                );
-            }
-            if !*tools && *max_rounds > 1 {
-                tracing::warn!(
-                    "artifact set review grades files on disk; a text-only fixer (no --tools) cannot change them"
-                );
-            }
-            (rendered.text.clone(), rendered.create_seed())
-        }
-        _ => (artifact, None),
-    };
     let opted_out = *no_create_seed || !cfg.agent.create_seed;
     let seed = match &artifact_file {
         Some(path) => live_create_seed(opted_out, &workdir, path, &artifact),
@@ -2445,12 +3646,39 @@ async fn prepare_live_loop(
         }
         _ => None,
     };
-    // Tool scope for `--tools`: the full built-in tool floor, Gate-enforced per call. Text-only (default)
-    // records an empty scope, as before. MCP servers: enrolled from config when `--tools` is on —
-    // fail-soft per server, names join the model allowlist, the unchanged Gate still enforces every
-    // call.
-    let mut registry = polymorph_tools::registry::v1_registry();
+    // Tool scope for `--tools`: lean 6-tool floor for local Ollama/loopback
+    // backends unless `local_extra_tools` is enabled; full built-in tool floor
+    // for cloud models, Gate-enforced per call. Text-only (default) records an
+    // empty scope, as before. MCP servers: enrolled from config when `--tools`
+    // is on — fail-soft per server, names join the model allowlist, the
+    // unchanged Gate still enforces every call.
+    let exec_model = router
+        .chain(mode.executor_role())
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    let is_local = is_local_backend(&exec_model, &cfg.providers);
+    let mut registry =
+        polymorph_tools::registry::v1_registry_for(is_local, cfg.agent.local_extra_tools);
     registry.set_output_spill(output_spill(&cfg.agent));
+    let requested_edit_format = edit_format.unwrap_or(cfg.agent.edit_format);
+    let resolved_edit_format = polymorph_review::configure_registry_edit_format(
+        &mut registry,
+        requested_edit_format,
+        &exec_model,
+        &cfg.providers,
+    );
+    if let Some(ledger) = restore.as_ref() {
+        ledger.attach_to_registry(&mut registry);
+    }
+    tracing::debug!(
+        is_local,
+        local_extra_tools = cfg.agent.local_extra_tools,
+        ?requested_edit_format,
+        ?resolved_edit_format,
+        model = %exec_model,
+        "configured fixer tool registry and edit format"
+    );
     let mut tool_names: Vec<String> = registry.names();
     let mut lsp_languages: Vec<String> = Vec::new();
     if *tools {
@@ -2467,9 +3695,13 @@ async fn prepare_live_loop(
         // RenderDoc binary: single enroll from `[renderdoc]`, fail-soft (warn past a bad path); the
         // `rdoc_capture` name rides the built-in tool floor already. Bench stays unwired.
         let _rdoc = polymorph_tools::renderdoc::wire_renderdoc(&registry, &cfg.renderdoc.cmd).await;
-        // Web backend: enroll `[web]` (fail-soft like rdoc); the `web_search`/`web_extract` names
-        // ride the built-in tool floor already. Bench stays unwired.
-        let _web = polymorph_tools::web::wire_web(&registry, &cfg.web).await;
+        // Web backend: enroll `[web]` only when online; offline mode disables web tools fail-closed.
+        if effective_offline {
+            tracing::debug!("offline mode: web_search/web_extract disabled");
+            tool_names.retain(|n| n != "web_search" && n != "web_extract");
+        } else {
+            let _web = polymorph_tools::web::wire_web(&registry, &cfg.web).await;
+        }
     } else if reviewer_tools {
         // A tool reviewer's `lsp_*` lookups need the servers even when the fixer is text-only
         // (which never consults them).
@@ -2480,16 +3712,41 @@ async fn prepare_live_loop(
     registry
         .apply_script_hooks(&cfg.hooks)
         .map_err(|e| anyhow::anyhow!("invalid [[hooks]] config: {e:#}"))?;
-    // The drive's own events ledger (any name — a rerun usually reuses the last run's path) never
-    // surfaces in fixer `grep`/`glob`.
-    if let Some(path) = entry.events_json {
-        let path = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            std::env::current_dir()?.join(path)
-        };
-        registry.hide_from_scans(path);
+    // Resolve ledger path (CLI `--ledger` overrides trusted `[agent] ledger_path`).
+    let effective_ledger_path = ledger_arg.clone().or_else(|| cfg.agent.ledger_path.clone());
+    // Active output files never surface in fixer `grep`/`glob` and are non-overridably protected
+    // from fixer mutation unless `--allow-harness-edits` is explicitly set.
+    let mut active_output_paths: Vec<std::path::PathBuf> = Vec::new();
+    for out_path in [
+        entry.events_json,
+        effective_ledger_path.as_deref(),
+        receipt_out.as_deref(),
+        sarif_out.as_deref(),
+        attest_out.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let abs = resolve_output_abs(out_path)?;
+        registry.hide_from_scans(abs.clone());
+        active_output_paths.push(abs);
     }
+    let protected_paths = Arc::new(
+        polymorph_core::path_guard::ProtectedPaths::compile(
+            workdir_root,
+            &polymorph_core::path_guard::ProtectedPathsOptions {
+                allow_harness_edits: *allow_harness_edits,
+                allow_gitignore_edit: *allow_gitignore_edit,
+                protect_tests: *protect_tests,
+                extra_globs: cfg.agent.protect_paths.clone(),
+                active_output_paths,
+                case_insensitive: None,
+            },
+        )
+        .map_err(|e| anyhow::anyhow!("invalid protected paths configuration: {e}"))?,
+    );
+    registry.set_protected_paths((*protected_paths).clone());
+    let protected_gate = Arc::new(polymorph_review::HarnessGate::default());
     // The drive tree's marker file is harness state, never project content.
     if let Some(tree) = &drive_tree {
         registry.hide_from_scans(tree.path().join(polymorph_delegate::WORKTREE_MARKER));
@@ -2497,6 +3754,7 @@ async fn prepare_live_loop(
     let registry = std::sync::Arc::new(registry);
     // Reviewer: opt-in read-only tool loop over the shared registry (same LSP pool, spill policy,
     // hooks and scan hiding); off = the single text turn, byte-identical.
+    let review_client = new_llm_client(effective_offline)?;
     let review_target = LlmTarget::Managed {
         router: router.clone(),
         providers: cfg.providers.clone(),
@@ -2507,7 +3765,7 @@ async fn prepare_live_loop(
     let (review_runner, review_tools): (Arc<dyn polymorph_delegate::TurnRunner>, _) =
         if reviewer_tools {
             let runner = std::sync::Arc::new(polymorph_review::ToolReviewTurnRunner::live(
-                polymorph_llm::LlmClient::with_fresh_conversation(),
+                review_client,
                 review_target,
                 review_system,
                 registry.clone(),
@@ -2519,7 +3777,7 @@ async fn prepare_live_loop(
             (runner.clone(), Some(runner))
         } else {
             let runner = std::sync::Arc::new(ReviewTurnRunner {
-                client: polymorph_llm::LlmClient::with_fresh_conversation(),
+                client: review_client,
                 target: review_target,
                 system: review_system,
                 pinned: Default::default(),
@@ -2540,13 +3798,25 @@ async fn prepare_live_loop(
             .iter()
             .chain(lsp_gate.iter())
             .chain(proof_gate_seed.iter())
+            .chain(std::iter::once(&protected_gate))
             .cloned()
             .collect(),
     };
-    let gate = polymorph_tools::Gate::from_config(&cfg.permissions);
+    let mut layered_gate =
+        polymorph_tools::gate::LayeredGate::from_layers(&loaded_cfg.permission_layers);
+    if effective_offline {
+        let mut layers = layered_gate.layers().to_vec();
+        layers.push(polymorph_tools::Gate::new(
+            Vec::new(),
+            vec!["web_search".into(), "web_extract".into()],
+        ));
+        layered_gate = polymorph_tools::gate::LayeredGate::new(layers);
+    }
+    let gate = layered_gate.into_gate();
+    let fixer_client = new_llm_client(effective_offline)?;
     let runner: Arc<dyn polymorph_delegate::TurnRunner> = if *tools {
         let mut fixer = AgenticFixRunner::live(
-            polymorph_llm::LlmClient::with_fresh_conversation(),
+            fixer_client,
             LlmTarget::Managed {
                 router: router.clone(),
                 providers: cfg.providers.clone(),
@@ -2567,24 +3837,31 @@ async fn prepare_live_loop(
         // S advisor: project toggle (`[advisor] enabled`); off = pre-S behavior exactly (bench
         // ablation below unwired).
         if cfg.advisor.enabled {
-            fixer.advisor = Some(polymorph_review::AdvisorRunner::managed(
-                router,
+            let advisor_client = new_llm_client(effective_offline)?;
+            fixer.advisor = Some(polymorph_review::AdvisorRunner::managed_with_client(
+                advisor_client,
+                router.clone(),
                 cfg.providers.clone(),
-                state,
+                state.clone(),
             ));
         }
-        match lsp_gate {
+        let fixer_runner: Arc<dyn polymorph_delegate::TurnRunner> = match lsp_gate.as_ref() {
             Some(gate) => Arc::new(polymorph_review::LspGateRunner {
                 inner: Arc::new(fixer),
-                gate,
+                gate: gate.clone(),
             }),
             None => Arc::new(fixer),
-        }
+        };
+        Arc::new(polymorph_review::ProtectedPathGateRunner {
+            inner: fixer_runner,
+            gate: protected_gate,
+            protected: protected_paths,
+        })
     } else {
         Arc::new(FixTurnRunner {
-            client: polymorph_llm::LlmClient::with_fresh_conversation(),
+            client: fixer_client,
             target: LlmTarget::Managed {
-                router,
+                router: router.clone(),
                 providers: cfg.providers.clone(),
                 state,
                 // Mode-routed: Plan in plan mode.
@@ -2597,6 +3874,7 @@ async fn prepare_live_loop(
     };
     // Outermost decorator: the verify commands run after the whole fix
     // turn (and its LSP record), before the reviewer sees the result.
+    let verify_cmds_for_receipt = verify_cmds.clone();
     let runner: Arc<dyn polymorph_delegate::TurnRunner> = match verify_gate {
         Some(gate) => Arc::new(polymorph_review::VerifyGateRunner {
             inner: runner,
@@ -2634,22 +3912,97 @@ async fn prepare_live_loop(
         merge: None,
         // Empty-text fallback: the file always exists here (read at fn start), so grading file work
         // on blank child text is honest in every mode; non-empty text keeps exact behavior.
-        artifact_path: artifact_file,
+        artifact_path: artifact_file.clone(),
         // The reviewer grades every file the fixer mutated, not only the artifact file.
         peripherals: Some(Default::default()),
         // `Some` grades the whole set from disk each round.
-        artifact_set,
+        artifact_set: artifact_set.clone(),
     };
+    let mut artifact_paths: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(af) = &artifact_file {
+        artifact_paths.push(af.clone());
+    }
+    if let Some(set) = &artifact_set {
+        if let Ok(rendered) = set.render(workdir_root) {
+            for entry in rendered.ids() {
+                artifact_paths.push(std::path::PathBuf::from(entry));
+            }
+        }
+    }
+    let pre_digests = collect_artifact_digests(workdir_root, &artifact_paths);
+    let mut header_models = std::collections::BTreeMap::new();
+    let mut models_used = Vec::new();
+    if let Some(m) = router
+        .chain(polymorph_core::Role::Review)
+        .into_iter()
+        .next()
+    {
+        header_models.insert("review".to_string(), m.clone());
+        models_used.push(m);
+    }
+    if let Some(m) = router.chain(mode.executor_role()).into_iter().next() {
+        let role_key = match mode {
+            polymorph_review::LoopMode::Act => "act",
+            polymorph_review::LoopMode::Plan => "plan",
+        };
+        header_models.insert(role_key.to_string(), m.clone());
+        if !models_used.contains(&m) {
+            models_used.push(m);
+        }
+    }
+    let resolved_edit_fmt_label = edit_format_label(resolved_edit_format);
+    let goal_sha256 = polymorph_core::config::sha256_prefixed(goal.as_bytes());
+    let run_id = uuid::Uuid::new_v4().to_string();
+    let run_header = build_run_header(
+        workdir_root,
+        &loaded_cfg,
+        effective_offline,
+        resolved_edit_fmt_label,
+        header_models,
+        vec![
+            ledger::PackProvenance {
+                role: "review".to_string(),
+                pack: review_pack.display().to_string(),
+                source: review_prov.source,
+                sha256: review_prov.sha256,
+            },
+            ledger::PackProvenance {
+                role: match mode {
+                    polymorph_review::LoopMode::Act => "act",
+                    polymorph_review::LoopMode::Plan => "plan",
+                }
+                .to_string(),
+                pack: exec_pack_path.display().to_string(),
+                source: exec_prov.source,
+                sha256: exec_prov.sha256,
+            },
+        ],
+        &serde_json::json!({
+            "cmd": if entry.drive { "review drive" } else { "review run" },
+            "goal_sha256": goal_sha256,
+            "mode": mode_label(mode),
+            "max_rounds": max_rounds,
+            "tools": tools,
+            "max_tool_rounds": max_tool_rounds,
+            "edit_format": resolved_edit_fmt_label,
+            "protect_tests": protect_tests,
+            "allow_harness_edits": allow_harness_edits,
+            "allow_gitignore_edit": allow_gitignore_edit,
+            "verify_cmds": verify_cmds_for_receipt,
+            "offline": effective_offline,
+        }),
+    );
     let loop_cfg = polymorph_core::LoopConfig {
         max_iterations: *max_rounds,
         ..Default::default()
     };
     Ok(LiveLoopParts {
         proof: proof_gate.clone(),
+        lsp_gate,
         reviewer,
         executor,
         loop_cfg,
-        goal: goal.clone(),
+        goal: goal.to_string(),
         criteria: criteria.clone(),
         artifact,
         mode,
@@ -2658,6 +4011,21 @@ async fn prepare_live_loop(
         restore,
         review_tools,
         drive_tree,
+        pricing,
+        cost_source,
+        role_pricing,
+        run_id,
+        workdir_path,
+        pre_digests,
+        ledger_path: effective_ledger_path,
+        receipt_out: receipt_out.clone(),
+        sarif_out: sarif_out.clone(),
+        attest_out: attest_out.clone(),
+        signing_key: signing_key.clone(),
+        run_header,
+        verify_cmds: verify_cmds_for_receipt,
+        models_used,
+        goal_sha256,
     })
 }
 
@@ -2684,17 +4052,19 @@ async fn open_drive_tree(
 }
 
 /// Re-spell the operator's paths for the `--repo` drive tree: the artifact
-/// file and every declared set member become repo-relative (resolved
-/// against the tree, like every tool path), and the `--diff` default base
-/// (`HEAD`) pins to the drive's start commit, so a fixer `git commit` in
+/// file, every declared set member, and `proof_request` become repo-relative
+/// (resolved against the tree, like every tool path), and the `--diff` default
+/// base (`HEAD`) pins to the drive's start commit, so a fixer `git commit` in
 /// the tree cannot hide its own changes.
 fn rebase_on_drive_tree(
     tree: &polymorph_delegate::DriveWorktree,
     artifact_file: Option<&std::path::PathBuf>,
     artifact_set: Option<polymorph_review::ArtifactSet>,
+    proof_request: Option<&std::path::PathBuf>,
 ) -> anyhow::Result<(
     Option<std::path::PathBuf>,
     Option<polymorph_review::ArtifactSet>,
+    Option<std::path::PathBuf>,
 )> {
     let artifact_file = match artifact_file {
         Some(path) => Some(std::path::PathBuf::from(repo_relative(
@@ -2715,31 +4085,51 @@ fn rebase_on_drive_tree(
         }
         None => None,
     };
-    Ok((artifact_file, artifact_set))
+    let proof_request = match proof_request {
+        Some(path) => Some(std::path::PathBuf::from(
+            repo_relative(tree.repo(), &path.to_string_lossy())
+                .map_err(|e| anyhow::anyhow!("--proof-request {} rejected: {e}", path.display()))?,
+        )),
+        None => None,
+    };
+    Ok((artifact_file, artifact_set, proof_request))
 }
 
-/// One `--repo` path, repo-relative: a relative path already is (the repo
-/// root is the drive's workdir); an absolute one must lie inside the repo
-/// (a missing file, a CREATE job, resolves through its parent). Outside
-/// refuses: the drive would read or write the operator's files.
+/// One `--repo` path, repo-relative and canonically confined within `repo`.
+/// Relative paths must not escape `repo` via `..` or symlinks (both literal
+/// paths and globs are validated); absolute paths must lie inside `repo` (a
+/// missing file resolves through its parent). Outside refuses: the drive would
+/// read or write the operator's files.
 fn repo_relative(repo: &std::path::Path, raw: &str) -> anyhow::Result<String> {
-    let path = std::path::Path::new(raw);
-    if !path.is_absolute() {
-        return Ok(raw.to_string());
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("path must be non-empty");
     }
-    let canon = |p: &std::path::Path| std::fs::canonicalize(p).ok();
-    let full = canon(path).or_else(|| Some(canon(path.parent()?)?.join(path.file_name()?)));
-    let rel = canon(repo).zip(full).and_then(|(root, full)| {
-        full.strip_prefix(&root)
-            .ok()
-            .map(|rel| rel.to_string_lossy().replace('\\', "/"))
-    });
-    rel.ok_or_else(|| {
+    if trimmed.contains('\0') {
+        anyhow::bail!("path must not contain NUL bytes");
+    }
+    let path = std::path::Path::new(trimmed);
+    let has_glob = trimmed.contains(['*', '?', '[', '{']);
+    if !path.is_absolute() && has_glob {
+        polymorph_mcp::validate_artifact_entry(repo, trimmed)
+            .map_err(|e| anyhow::anyhow!("{raw} is outside --repo {}: {e}", repo.display()))?;
+        return Ok(trimmed.to_string());
+    }
+    let canon_repo = std::fs::canonicalize(repo)
+        .map_err(|e| anyhow::anyhow!("cannot canonicalize --repo {}: {e}", repo.display()))?;
+    let contained = polymorph_core::path_guard::contain_within(&canon_repo, path).map_err(|e| {
+        anyhow::anyhow!(
+            "{raw} is outside --repo {}: with --repo, name files inside the repo (relative paths are repo-relative): {e}",
+            repo.display()
+        )
+    })?;
+    let rel = contained.strip_prefix(&canon_repo).map_err(|_| {
         anyhow::anyhow!(
             "{raw} is outside --repo {}: with --repo, name files inside the repo (relative paths are repo-relative)",
             repo.display()
         )
-    })
+    })?;
+    Ok(rel.to_string_lossy().replace('\\', "/"))
 }
 
 /// The review scope the set flags ask for: `None` without `--artifact-files` and `--diff` (single-
@@ -2916,7 +4306,7 @@ fn report_to_events(
         });
         for issue in &r.issues {
             events.push(DriveEvent::Finding {
-                location: String::new(),
+                location: exports::extract_finding_location(issue).unwrap_or_default(),
                 message: issue.clone(),
             });
         }
@@ -2981,12 +4371,47 @@ fn events_json_value(events: &[polymorph_drive::DriveEvent]) -> serde_json::Valu
                     rounds_max,
                     tools_used,
                     tools_max,
+                    prompt_tokens,
+                    completion_tokens,
+                    total_tokens,
+                    tokens_estimated,
+                    estimated_cost_micros,
+                    estimated_cost_usd_display,
+                    cost_source,
+                    by_role,
                 } => {
-                    serde_json::json!({
+                    let mut obj = serde_json::json!({
                         "type": "budget", "rounds_used": rounds_used,
                         "rounds_max": rounds_max, "tools_used": tools_used,
                         "tools_max": tools_max
-                    })
+                    });
+                    if let Some(map) = obj.as_object_mut() {
+                        if let Some(v) = prompt_tokens {
+                            map.insert("prompt_tokens".into(), serde_json::json!(v));
+                        }
+                        if let Some(v) = completion_tokens {
+                            map.insert("completion_tokens".into(), serde_json::json!(v));
+                        }
+                        if let Some(v) = total_tokens {
+                            map.insert("total_tokens".into(), serde_json::json!(v));
+                        }
+                        if let Some(v) = tokens_estimated {
+                            map.insert("tokens_estimated".into(), serde_json::json!(v));
+                        }
+                        if let Some(v) = estimated_cost_micros {
+                            map.insert("estimated_cost_micros".into(), serde_json::json!(v));
+                        }
+                        if let Some(v) = estimated_cost_usd_display {
+                            map.insert("estimated_cost_usd_display".into(), serde_json::json!(v));
+                        }
+                        if let Some(v) = cost_source {
+                            map.insert("cost_source".into(), serde_json::json!(v));
+                        }
+                        if !by_role.is_empty() {
+                            map.insert("by_role".into(), serde_json::json!(by_role));
+                        }
+                    }
+                    obj
                 }
                 DriveEvent::ProofRound {
                     round,
@@ -3005,11 +4430,24 @@ fn events_json_value(events: &[polymorph_drive::DriveEvent]) -> serde_json::Valu
                     certificate_digest,
                     summary,
                     certificate_source_present,
-                } => serde_json::json!({
-                    "type": "proof", "verdict": verdict, "class": class,
-                    "certificate_digest": certificate_digest, "summary": summary,
-                    "certificate_source_present": certificate_source_present
-                }),
+                    trust_tier,
+                    backend,
+                } => {
+                    let mut obj = serde_json::json!({
+                        "type": "proof", "verdict": verdict, "class": class,
+                        "certificate_digest": certificate_digest, "summary": summary,
+                        "certificate_source_present": certificate_source_present
+                    });
+                    if let Some(map) = obj.as_object_mut() {
+                        if let Some(v) = trust_tier {
+                            map.insert("trust_tier".into(), serde_json::json!(v));
+                        }
+                        if let Some(v) = backend {
+                            map.insert("backend".into(), serde_json::json!(v));
+                        }
+                    }
+                    obj
+                }
                 DriveEvent::Halted { reason } => {
                     serde_json::json!({"type": "halted", "reason": reason})
                 }
@@ -3021,16 +4459,325 @@ fn events_json_value(events: &[polymorph_drive::DriveEvent]) -> serde_json::Valu
     )
 }
 
-async fn run_review_live(
-    args: Box<ReviewRunArgs>,
-    overrides: &polymorph_core::config::CliOverrides,
+fn mode_label(mode: polymorph_review::LoopMode) -> &'static str {
+    match mode {
+        polymorph_review::LoopMode::Act => "act",
+        polymorph_review::LoopMode::Plan => "plan",
+    }
+}
+
+fn open_drive_ledger(parts: &LiveLoopParts) -> anyhow::Result<Option<ledger::LedgerWriter>> {
+    let Some(path) = parts.ledger_path.as_deref() else {
+        return Ok(None);
+    };
+    let mut writer = ledger::LedgerWriter::open(path, &parts.run_id)?;
+    writer.append_run_header(&parts.run_header)?;
+    Ok(Some(writer))
+}
+
+fn finalize_drive_interrupted(
+    _parts: &LiveLoopParts,
+    events_json: Option<&std::path::Path>,
+    rollback: Option<&polymorph_review::RollbackReport>,
+    ledger_writer: &mut Option<ledger::LedgerWriter>,
 ) -> anyhow::Result<()> {
-    let mut parts = prepare_live_loop(&args, overrides, LoopEntry::default()).await?;
-    let (report, rollback) = parts.run_guarded(true).await?;
-    print_loop_report(&report, &parts.review_reports());
-    print_rollback(rollback.as_ref());
-    parts.finish();
+    let halted = polymorph_drive::DriveEvent::Halted {
+        reason: "interrupted".to_string(),
+    };
+    let events = vec![halted.clone()];
+    if let Some(writer) = ledger_writer.as_mut() {
+        writer.append_drive_event(&halted)?;
+        writer.append_interrupted("interrupted", rollback.is_some())?;
+    }
+    if let Some(path) = events_json {
+        let mut value = events_json_value(&events);
+        if let Some(rb) = rollback {
+            attach_rollback(&mut value, rb);
+        }
+        let mut bytes = serde_json::to_vec_pretty(&value)?;
+        bytes.push(b'\n');
+        ledger::write_bytes_atomic(path, &bytes, false)?;
+    }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_drive_completed(
+    parts: &LiveLoopParts,
+    events_json: Option<&std::path::Path>,
+    max_tool_rounds: u32,
+    report: &polymorph_review::LoopReport,
+    rollback: Option<&polymorph_review::RollbackReport>,
+    review_reports: &[polymorph_review::ReviewToolReport],
+    ledger_writer: &mut Option<ledger::LedgerWriter>,
+    emit_events_count: bool,
+) -> anyhow::Result<()> {
+    let mut events = report_to_events(report, parts.loop_cfg.max_iterations);
+    let proof_receipt = parts.proof.as_deref().and_then(|gate| {
+        let hist = gate.history();
+        events.extend(proof_events(&hist, gate.certificate_source_present()));
+        hist.last().map(|last| ledger::ProofReceipt {
+            verdict: last.verdict.clone(),
+            trust_tier: last.trust_tier.clone(),
+            backend: last.backend.clone(),
+            certificate_digest: last.certificate_digest.clone(),
+        })
+    });
+    let tools_used = parts
+        .executor
+        .tool_outcomes
+        .lock()
+        .map(|l| l.len())
+        .unwrap_or(0);
+    let (cost_micros, cost_display, resolved_source) = resolve_role_usage_cost(
+        &report.by_role,
+        report.usage,
+        &parts.role_pricing,
+        parts.pricing.as_ref(),
+        parts.cost_source,
+    );
+    let mut budget_ev = report.budget_event(
+        parts.loop_cfg.max_iterations as usize,
+        tools_used,
+        max_tool_rounds as usize,
+        parts.pricing.as_ref(),
+        parts.cost_source,
+    );
+    if let polymorph_drive::DriveEvent::Budget {
+        estimated_cost_micros,
+        estimated_cost_usd_display,
+        cost_source,
+        ..
+    } = &mut budget_ev
+    {
+        *estimated_cost_micros = cost_micros;
+        *estimated_cost_usd_display = cost_display.clone();
+        *cost_source = resolved_source;
+    }
+    events.push(budget_ev);
+
+    let extra_paths: Vec<std::path::PathBuf> = parts
+        .executor
+        .peripherals
+        .as_ref()
+        .map(|p| {
+            p.paths()
+                .into_iter()
+                .map(std::path::PathBuf::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    let artifacts = build_artifact_pairs(&parts.workdir_path, &parts.pre_digests, &extra_paths);
+    let mut usage_summary = report.usage_receipt_summary(parts.pricing.as_ref(), parts.cost_source);
+    usage_summary.estimated_cost_micros = cost_micros;
+    usage_summary.estimated_cost_usd_display = cost_display;
+    usage_summary.cost_source = resolved_source;
+    let (verdict_str, reason_opt) = match &report.outcome {
+        polymorph_review::Outcome::Passed { .. } => ("passed".to_string(), None),
+        polymorph_review::Outcome::Escalated { reason, .. } => {
+            ("halted".to_string(), Some(format!("{reason:?}")))
+        }
+    };
+    let rollback_outcome = rollback.map(|r| r.summary_lines().join("; "));
+    let ledger_head_hash = if let Some(writer) = ledger_writer.as_mut() {
+        for ev in &events {
+            writer.append_drive_event(ev)?;
+        }
+        let terminal = writer.append_terminal(&ledger::TerminalLedgerInfo {
+            verdict: verdict_str.clone(),
+            reason: reason_opt.clone(),
+            artifacts: artifacts.clone(),
+            usage: usage_summary.usage,
+            estimated_cost_micros: usage_summary.estimated_cost_micros,
+            estimated_cost_usd_display: usage_summary.estimated_cost_usd_display.clone(),
+            cost_source: usage_summary.cost_source,
+            rollback_executed: rollback.is_some(),
+            rollback_outcome,
+        })?;
+        Some(terminal.event_hash)
+    } else {
+        None
+    };
+
+    if let Some(path) = events_json {
+        let mut value = events_json_value(&events);
+        attach_review_tools(&mut value, report, review_reports);
+        if let Some(rb) = rollback {
+            attach_rollback(&mut value, rb);
+        }
+        let mut bytes = serde_json::to_vec_pretty(&value)?;
+        bytes.push(b'\n');
+        ledger::write_bytes_atomic(path, &bytes, false)?;
+    }
+
+    let lsp_errors = parts
+        .lsp_gate
+        .as_ref()
+        .map(|g| g.pending().len())
+        .unwrap_or(0);
+    let needs_receipt = parts.receipt_out.is_some() || parts.attest_out.is_some();
+    let receipt = needs_receipt.then(|| ledger::ReceiptV1 {
+        schema_version: ledger::RECEIPT_SCHEMA_VERSION.to_string(),
+        run_id: parts.run_id.clone(),
+        timestamp_utc: ledger::now_utc_rfc3339(),
+        polymorph_version: env!("CARGO_PKG_VERSION").to_string(),
+        repo_head_sha: parts.run_header.git_head_sha.clone(),
+        goal_sha256: parts.goal_sha256.clone(),
+        artifacts,
+        verdict: verdict_str,
+        rounds_used: report.rounds_log.len(),
+        verify_cmds: parts.verify_cmds.clone(),
+        lsp_errors,
+        proof: proof_receipt,
+        rollback_executed: rollback.is_some(),
+        usage: usage_summary.usage,
+        estimated_cost_micros: usage_summary.estimated_cost_micros,
+        estimated_cost_usd_display: usage_summary.estimated_cost_usd_display,
+        cost_source: usage_summary.cost_source,
+        models_used: parts.models_used.clone(),
+        ledger_head_hash,
+    });
+    if let (Some(path), Some(rcpt)) = (parts.receipt_out.as_deref(), receipt.as_ref()) {
+        ledger::write_receipt_atomic(path, rcpt)?;
+    }
+    if let Some(path) = parts.sarif_out.as_deref() {
+        let mut extra_findings: Vec<exports::SarifFinding> = Vec::new();
+        if let Some(lsp_gate) = parts.lsp_gate.as_ref() {
+            for f in lsp_gate.pending() {
+                extra_findings.push(exports::SarifFinding {
+                    rule_id: "polymorph/lsp-error".to_string(),
+                    severity: "error".to_string(),
+                    message: f.issue,
+                    file: (!f.file.is_empty()).then_some(f.file),
+                    start_line: f.line,
+                });
+            }
+        }
+        let sarif = exports::build_sarif_v210(&events, &extra_findings);
+        exports::write_sarif_atomic(path, &sarif)?;
+    }
+    if let (Some(path), Some(rcpt)) = (parts.attest_out.as_deref(), receipt.as_ref()) {
+        let (envelope, signed) =
+            exports::build_dsse_attestation(rcpt, parts.signing_key.as_deref())?;
+        exports::write_dsse_atomic(path, &envelope)?;
+        if !signed {
+            eprintln!(
+                "warning: UNSIGNED attestation written to {} (configure --signing-key or POLYMORPH_LEDGER_SIGNING_KEY to sign)",
+                path.display()
+            );
+        }
+    }
+
+    if emit_events_count {
+        match &report.outcome {
+            polymorph_review::Outcome::Passed { rounds } => println!(
+                "DRIVE PASSED in {rounds} round{} ({} events)",
+                if *rounds == 1 { "" } else { "s" },
+                events.len()
+            ),
+            polymorph_review::Outcome::Escalated { reason, rounds } => println!(
+                "DRIVE HALTED after {rounds} rounds: {reason:?} ({}, {} events)",
+                if rollback.is_some() {
+                    "tree rolled back"
+                } else if parts.drive_tree.is_some() {
+                    "--repo worktree discarded"
+                } else {
+                    "tree kept"
+                },
+                events.len()
+            ),
+        }
+    }
+    Ok(())
+}
+
+fn acquire_drive_lock_and_check_journal(
+    lock_root: &std::path::Path,
+    lock_held_by_parent: bool,
+) -> anyhow::Result<Option<polymorph_core::repo_lock::RepoLock>> {
+    let repo_lock = if lock_held_by_parent {
+        None
+    } else {
+        match polymorph_core::repo_lock::RepoLock::acquire(lock_root) {
+            Ok(lock) => Some(lock),
+            Err(polymorph_core::repo_lock::RepoLockError::Busy { path }) => {
+                return Err(CliExit::new(
+                    CliExit::DRIVE_LOCK_BUSY,
+                    format!(
+                        "drive lock is busy at {} (another drive is already running for this repository)",
+                        path.display()
+                    ),
+                )
+                .into());
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
+    if polymorph_review::restore::has_active_journal(lock_root)? {
+        return Err(CliExit::new(
+            CliExit::ROLLBACK_JOURNAL_PRESENT,
+            format!(
+                "unrecovered rollback journal found under {}/{}; run `polymorph rollback recover` or `polymorph rollback discard` before starting a new drive",
+                lock_root.display(),
+                polymorph_review::restore::ACTIVE_ROLLBACK_REL_DIR
+            ),
+        )
+        .into());
+    }
+    Ok(repo_lock)
+}
+
+async fn run_review_live(
+    mut args: Box<ReviewRunArgs>,
+    overrides: &polymorph_core::config::CliOverrides,
+    trust_opts: &polymorph_core::config::TrustOptions,
+    cli_offline: bool,
+) -> anyhow::Result<()> {
+    apply_drive_spec_file(&mut args)?;
+    let _repo_lock = if args.tools {
+        let lock_root = match &args.repo {
+            Some(repo) => repo.clone(),
+            None => std::env::current_dir()?,
+        };
+        acquire_drive_lock_and_check_journal(&lock_root, args.lock_held_by_parent)?
+    } else {
+        None
+    };
+    let max_tool_rounds = args.max_tool_rounds;
+    let mut parts = prepare_live_loop_with_context(
+        &args,
+        overrides,
+        trust_opts,
+        cli_offline,
+        LoopEntry::default(),
+    )
+    .await?;
+    let mut ledger_writer = open_drive_ledger(&parts)?;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    match parts.run_guarded_cancellable(true, &cancel).await {
+        DriveRunOutcome::Interrupted { rollback } => {
+            finalize_drive_interrupted(&parts, None, rollback.as_ref(), &mut ledger_writer)?;
+            parts.finish();
+            Err(CliExit::new(CliExit::INTERRUPTED, "interrupted (Ctrl-C)").into())
+        }
+        DriveRunOutcome::Completed { report, rollback } => {
+            let review_reports = parts.review_reports();
+            print_loop_report(&report, &review_reports);
+            print_rollback(rollback.as_ref());
+            finalize_drive_completed(
+                &parts,
+                None,
+                max_tool_rounds,
+                &report,
+                rollback.as_ref(),
+                &review_reports,
+                &mut ledger_writer,
+                false,
+            )?;
+            parts.finish();
+            Ok(())
+        }
+    }
 }
 
 /// Rollback summary lines on the board.
@@ -3079,6 +4826,8 @@ fn proof_events(
             certificate_digest: last.certificate_digest.clone(),
             summary: last.summary.clone(),
             certificate_source_present: source_present,
+            trust_tier: (!last.trust_tier.is_empty()).then(|| last.trust_tier.clone()),
+            backend: (!last.backend.is_empty()).then(|| last.backend.clone()),
         });
     }
     events
@@ -3087,81 +4836,118 @@ fn proof_events(
 /// `review drive`: goal-as-text in (no ingestion — softened charter),
 /// `DriveEvent` vec JSON out (drive machine seam), human board on stdout.
 /// DAG pre-pass and merge-back are not implemented.
+#[cfg(test)]
 async fn run_review_drive(
     args: Box<ReviewRunArgs>,
     events_json: Option<std::path::PathBuf>,
     overrides: &polymorph_core::config::CliOverrides,
 ) -> anyhow::Result<()> {
+    run_review_drive_with_context(
+        args,
+        events_json,
+        overrides,
+        &polymorph_core::config::TrustOptions::default(),
+        false,
+        None,
+    )
+    .await
+}
+
+async fn run_review_drive_with_context(
+    args: Box<ReviewRunArgs>,
+    events_json: Option<std::path::PathBuf>,
+    overrides: &polymorph_core::config::CliOverrides,
+    trust_opts: &polymorph_core::config::TrustOptions,
+    cli_offline: bool,
+    external_cancel: Option<tokio_util::sync::CancellationToken>,
+) -> anyhow::Result<()> {
+    let config_paths = polymorph_core::config::ConfigPaths::default_for_cwd();
+    run_review_drive_with_config_paths(
+        args,
+        events_json,
+        overrides,
+        trust_opts,
+        cli_offline,
+        external_cancel,
+        &config_paths,
+    )
+    .await
+}
+
+async fn run_review_drive_with_config_paths(
+    mut args: Box<ReviewRunArgs>,
+    events_json: Option<std::path::PathBuf>,
+    overrides: &polymorph_core::config::CliOverrides,
+    trust_opts: &polymorph_core::config::TrustOptions,
+    cli_offline: bool,
+    external_cancel: Option<tokio_util::sync::CancellationToken>,
+    config_paths: &polymorph_core::config::ConfigPaths,
+) -> anyhow::Result<()> {
+    apply_drive_spec_file(&mut args)?;
+    let lock_root = match &args.repo {
+        Some(repo) => repo.clone(),
+        None => std::env::current_dir()?,
+    };
+    let _repo_lock = acquire_drive_lock_and_check_journal(&lock_root, args.lock_held_by_parent)?;
     let max_tool_rounds = args.max_tool_rounds;
     let entry = LoopEntry {
         drive: true,
         events_json: events_json.as_deref(),
     };
-    let mut parts = prepare_live_loop(&args, overrides, entry).await?;
-    let (report, rollback) = parts.run_guarded(true).await?;
-    let review_reports = parts.review_reports();
-    print_loop_report(&report, &review_reports);
-    print_rollback(rollback.as_ref());
-    let mut events = report_to_events(&report, parts.loop_cfg.max_iterations);
-    if let Some(gate) = parts.proof.as_deref() {
-        events.extend(proof_events(
-            &gate.history(),
-            gate.certificate_source_present(),
-        ));
-    }
-    let tools_used = parts
-        .executor
-        .tool_outcomes
-        .lock()
-        .map(|l| l.len())
-        .unwrap_or(0);
-    events.push(polymorph_drive::DriveEvent::Budget {
-        rounds_used: report.rounds_log.len(),
-        rounds_max: parts.loop_cfg.max_iterations as usize,
-        tools_used,
-        tools_max: max_tool_rounds as usize,
-    });
-    if let Some(path) = events_json {
-        let mut value = events_json_value(&events);
-        attach_review_tools(&mut value, &report, &review_reports);
-        if let Some(rollback) = &rollback {
-            attach_rollback(&mut value, rollback);
+    let mut parts = prepare_live_loop_with_config_paths(
+        &args,
+        overrides,
+        trust_opts,
+        cli_offline,
+        entry,
+        config_paths,
+    )
+    .await?;
+    let mut ledger_writer = open_drive_ledger(&parts)?;
+    let is_cli = external_cancel.is_none();
+    let cancel = external_cancel.unwrap_or_default();
+    let outcome = parts.run_guarded_cancellable(is_cli, &cancel).await;
+    match outcome {
+        DriveRunOutcome::Interrupted { rollback } => {
+            finalize_drive_interrupted(
+                &parts,
+                events_json.as_deref(),
+                rollback.as_ref(),
+                &mut ledger_writer,
+            )?;
+            parts.finish();
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+            let _ = std::io::stderr().flush();
+            Err(CliExit::new(CliExit::INTERRUPTED, "interrupted (Ctrl-C)").into())
         }
-        std::fs::write(&path, serde_json::to_string_pretty(&value)?)
-            .map_err(|e| anyhow::anyhow!("drive: cannot write {}: {e}", path.display()))?;
-    }
-    match &report.outcome {
-        polymorph_review::Outcome::Passed { rounds } => println!(
-            "DRIVE PASSED in {rounds} round{} ({} events)",
-            if *rounds == 1 { "" } else { "s" },
-            events.len()
-        ),
-        polymorph_review::Outcome::Escalated { reason, rounds } => println!(
-            "DRIVE HALTED after {rounds} rounds: {reason:?} ({}, {} events)",
-            if rollback.is_some() {
-                "tree rolled back"
-            } else if parts.drive_tree.is_some() {
-                "--repo worktree discarded"
-            } else {
-                "tree kept"
-            },
-            events.len()
-        ),
-    }
-    parts.finish();
-    // Explicit flush (kept from the concurrent Antigravity fix): normally
-    // redundant on clean return, but guarantees console output lands even
-    // if a downstream drop misbehaves. No std::process::exit here, though:
-    // mid-future exit skips async destructors, Tokio shutdown, and
-    // log-guard flush, and kills any test calling this. Propagate via
-    // Result so main's return drives the exit code instead.
-    use std::io::Write;
-    let _ = std::io::stdout().flush();
-    let _ = std::io::stderr().flush();
-    match &report.outcome {
-        polymorph_review::Outcome::Passed { .. } => Ok(()),
-        polymorph_review::Outcome::Escalated { reason, rounds } => {
-            anyhow::bail!("DRIVE HALTED after {rounds} rounds: {reason:?}")
+        DriveRunOutcome::Completed { report, rollback } => {
+            let review_reports = parts.review_reports();
+            print_loop_report(&report, &review_reports);
+            print_rollback(rollback.as_ref());
+            finalize_drive_completed(
+                &parts,
+                events_json.as_deref(),
+                max_tool_rounds,
+                &report,
+                rollback.as_ref(),
+                &review_reports,
+                &mut ledger_writer,
+                true,
+            )?;
+            parts.finish();
+            // Explicit flush: guarantees console output lands even if a downstream
+            // drop misbehaves. No std::process::exit: propagate via Result so
+            // async destructors, Tokio shutdown, and log-guard flush all run.
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+            let _ = std::io::stderr().flush();
+            match &report.outcome {
+                polymorph_review::Outcome::Passed { .. } => Ok(()),
+                polymorph_review::Outcome::Escalated { reason, rounds } => {
+                    anyhow::bail!("DRIVE HALTED after {rounds} rounds: {reason:?}")
+                }
+            }
         }
     }
 }
@@ -3186,6 +4972,8 @@ async fn run_review_eval_ab(
     review_model_b: String,
     max_rounds: u32,
     overrides: &polymorph_core::config::CliOverrides,
+    trust_opts: &polymorph_core::config::TrustOptions,
+    cli_offline: bool,
 ) -> anyhow::Result<()> {
     use polymorph_review::{BusExecutor, BusReviewer, FixTurnRunner, LlmTarget, ReviewTurnRunner};
     use std::sync::Arc;
@@ -3202,8 +4990,10 @@ async fn run_review_eval_ab(
         polymorph_review::LoopMode::Plan => &plan_pack,
     };
     let exec_system = polymorph_review::load_pack(exec_pack_path)?;
-    let (user_path, project_path) = polymorph_core::config::default_paths();
-    let cfg = polymorph_core::config::load_with_cli(&user_path, &project_path, overrides)?;
+    let (loaded_cfg, effective_offline) =
+        load_cwd_config_layered(overrides, trust_opts, cli_offline)?;
+    let cfg = loaded_cfg.config;
+    let llm_client = new_llm_client(effective_offline)?;
     // Per-arm reviewer chains: clone the configured roles, override ONLY
     // the review key (executors keep the configured mode chain on the base
     // router — the reviewer model is the isolated variable). Qualification
@@ -3225,7 +5015,7 @@ async fn run_review_eval_ab(
     let reviewer_a = BusReviewer {
         bus: bus.clone(),
         runner: Arc::new(ReviewTurnRunner {
-            client: polymorph_llm::LlmClient::with_fresh_conversation(),
+            client: llm_client.clone(),
             target: LlmTarget::Managed {
                 router: router_a,
                 providers: cfg.providers.clone(),
@@ -3242,7 +5032,7 @@ async fn run_review_eval_ab(
     let reviewer_b = BusReviewer {
         bus: bus.clone(),
         runner: Arc::new(ReviewTurnRunner {
-            client: polymorph_llm::LlmClient::with_fresh_conversation(),
+            client: llm_client.clone(),
             target: LlmTarget::Managed {
                 router: router_b,
                 providers: cfg.providers.clone(),
@@ -3260,7 +5050,7 @@ async fn run_review_eval_ab(
     // behavior, still the right default when the reviewer is the variable.
     let mk_fixer = |router: polymorph_llm::RoleRouter| {
         Arc::new(FixTurnRunner {
-            client: polymorph_llm::LlmClient::with_fresh_conversation(),
+            client: llm_client.clone(),
             target: LlmTarget::Managed {
                 router,
                 providers: cfg.providers.clone(),
@@ -3348,6 +5138,8 @@ async fn run_eval_live(
     format_raw: String,
     record: Option<std::path::PathBuf>,
     overrides: &polymorph_core::config::CliOverrides,
+    trust_opts: &polymorph_core::config::TrustOptions,
+    cli_offline: bool,
 ) -> anyhow::Result<()> {
     use polymorph_tools::hashline::{apply::normalize, SnapshotStore};
     // Bogus `--format` bails before any IO/scorer/LLM work
@@ -3380,9 +5172,10 @@ async fn run_eval_live(
         }
     };
     let system = polymorph_review::load_pack(&system_pack)?;
-    let (user_path, project_path) = polymorph_core::config::default_paths();
-    let cfg = polymorph_core::config::load_with_cli(&user_path, &project_path, overrides)?;
-    let client = polymorph_llm::LlmClient::with_fresh_conversation();
+    let (loaded_cfg, effective_offline) =
+        load_cwd_config_layered(overrides, trust_opts, cli_offline)?;
+    let cfg = loaded_cfg.config;
+    let client = new_llm_client(effective_offline)?;
     let mut state = polymorph_llm::FallbackState::new(std::time::Duration::from_secs(300));
     let cancel = tokio_util::sync::CancellationToken::new();
     let mut sink = String::new();
@@ -3828,6 +5621,8 @@ fn stability_table(boards: &[polymorph_tools::Scoreboard]) -> Vec<(String, usize
 async fn run_eval_sweep(
     args: EvalSweepArgs,
     overrides: &polymorph_core::config::CliOverrides,
+    trust_opts: &polymorph_core::config::TrustOptions,
+    cli_offline: bool,
 ) -> anyhow::Result<()> {
     use polymorph_tools::hashline::{apply::normalize, SnapshotStore};
     let EvalSweepArgs {
@@ -3867,9 +5662,10 @@ async fn run_eval_sweep(
         anyhow::bail!("nothing sweepable (all tasks skipped)");
     }
     let system = polymorph_review::load_pack(&system_pack)?;
-    let (user_path, project_path) = polymorph_core::config::default_paths();
-    let cfg = polymorph_core::config::load_with_cli(&user_path, &project_path, overrides)?;
-    let client = polymorph_llm::LlmClient::with_fresh_conversation();
+    let (loaded_cfg, effective_offline) =
+        load_cwd_config_layered(overrides, trust_opts, cli_offline)?;
+    let cfg = loaded_cfg.config;
+    let client = new_llm_client(effective_offline)?;
     let mut state = polymorph_llm::FallbackState::new(std::time::Duration::from_secs(300));
     let cancel = tokio_util::sync::CancellationToken::new();
     std::fs::create_dir_all(&record)
@@ -4055,6 +5851,8 @@ impl Drop for RemoveOnDrop {
 async fn run_eval(
     cmd: EvalCmd,
     overrides: &polymorph_core::config::CliOverrides,
+    trust_opts: &polymorph_core::config::TrustOptions,
+    offline: bool,
 ) -> anyhow::Result<()> {
     match cmd {
         EvalCmd::Run { args } => {
@@ -4076,6 +5874,8 @@ async fn run_eval(
                 format,
                 record,
                 overrides,
+                trust_opts,
+                offline,
             )
             .await
         }
@@ -4083,7 +5883,7 @@ async fn run_eval(
             let EvalCheckArgs { path, min_rate } = *args;
             run_eval_check(path, min_rate)
         }
-        EvalCmd::Sweep { args } => run_eval_sweep(*args, overrides).await,
+        EvalCmd::Sweep { args } => run_eval_sweep(*args, overrides, trust_opts, offline).await,
     }
 }
 
@@ -4104,13 +5904,16 @@ async fn run_exec(
     system: Option<String>,
     scope: Option<String>,
     overrides: polymorph_core::config::CliOverrides,
+    trust_opts: &polymorph_core::config::TrustOptions,
+    cli_offline: bool,
 ) -> anyhow::Result<()> {
     use polymorph_core::Role;
-    use polymorph_llm::{FallbackState, LlmClient, RoleRouter, StreamSink, DEFAULT_SYSTEM};
+    use polymorph_llm::{FallbackState, RoleRouter, StreamSink, DEFAULT_SYSTEM};
     use tokio_util::sync::CancellationToken;
 
-    let (user_path, project_path) = polymorph_core::config::default_paths();
-    let cfg = polymorph_core::config::load_with_cli(&user_path, &project_path, &overrides)?;
+    let (loaded_cfg, effective_offline) =
+        load_cwd_config_layered(&overrides, trust_opts, cli_offline)?;
+    let cfg = loaded_cfg.config;
     let router = RoleRouter::from_config(&cfg);
     let system = system.unwrap_or_else(|| DEFAULT_SYSTEM.to_string());
 
@@ -4131,7 +5934,7 @@ async fn run_exec(
         }
     }
 
-    let client = LlmClient::with_fresh_conversation();
+    let client = new_llm_client(effective_offline)?;
     let mut sink = StdoutSink;
     // One invocation = one fallback state (cooldowns + pool cursors).
     let mut state = FallbackState::new(std::time::Duration::from_secs(300));
@@ -4147,7 +5950,7 @@ async fn run_exec(
                 &mut sink,
             )
             .await?;
-        finish_exec(outcome.aborted);
+        finish_exec(outcome.aborted)?;
         return Ok(());
     }
     let (outcome, used) = client
@@ -4164,17 +5967,20 @@ async fn run_exec(
         )
         .await?;
     tracing::info!(model = used, "exec turn complete");
-    finish_exec(outcome.aborted);
-    Ok(())
+    finish_exec(outcome.aborted)
 }
 
-fn finish_exec(aborted: bool) {
+fn finish_exec(aborted: bool) -> anyhow::Result<()> {
     use std::io::Write;
     let _ = writeln!(std::io::stdout());
     if aborted {
-        eprintln!("[aborted by user — partial output above]");
-        std::process::exit(130);
+        return Err(CliExit::new(
+            CliExit::INTERRUPTED,
+            "[aborted by user — partial output above]",
+        )
+        .into());
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -5083,10 +6889,9 @@ mod tests {
         assert_eq!(skips.len(), 5, "skips: {skips:?}");
         assert!(skips.iter().all(|s| s.contains("rejection-task")));
         // Every scorable case carries an explicit content-specified
-        // instruction (never the strawman description): spot-check the
-        // previously unknowable answers are now derivable from the text.
-        // (Descriptions lack X/o.txt/emoji/ordering, so these asserts
-        // prove the instruction — not the fallback — is wired.)
+        // instruction. Descriptions omit X/o.txt/emoji/ordering, so these
+        // assertions verify the instruction text is wired rather than the
+        // fallback.
         let by_id = |id: &str| cases.iter().find(|c| c.id == id).unwrap();
         assert!(by_id("replace-range").instruction.contains("`X`"));
         assert!(by_id("mv-file").instruction.contains("o.txt"));
@@ -5210,7 +7015,7 @@ mod tests {
         let project = dir.path().join(".polymorph").join("config.toml");
         let msg = apply_config_set(&user, &project, "roles.default", "m1,m2").unwrap();
         assert!(msg.contains("roles.default"), "{msg}");
-        // Live-reload proof at the CLI layer too: the loader sees the edit.
+        // Reload check at the CLI layer: the loader sees the edit.
         let cfg = polymorph_core::config::load(&user, &project).unwrap();
         assert_eq!(
             cfg.chain_for(polymorph_core::Role::Default),
@@ -5672,7 +7477,7 @@ mod tests {
             Some(Commands::Review {
                 cmd: ReviewCmd::Drive { args, events_json },
             }) => {
-                assert_eq!(args.goal, "g");
+                assert_eq!(args.goal.as_deref(), Some("g"));
                 assert_eq!(events_json.unwrap(), std::path::PathBuf::from("ev.json"));
                 // The verify gate is off unless asked for.
                 assert!(args.verify_cmd.is_empty());
@@ -5748,14 +7553,12 @@ mod tests {
             },
             rounds_log: Vec::new(),
             surviving: Vec::new(),
+            usage: None,
+            by_role: std::collections::BTreeMap::new(),
+            tokens_estimated: false,
         };
         let mut events = report_to_events(&report, 3);
-        events.push(polymorph_drive::DriveEvent::Budget {
-            rounds_used: 1,
-            rounds_max: 3,
-            tools_used: 0,
-            tools_max: 30,
-        });
+        events.push(polymorph_drive::DriveEvent::budget(1, 3, 0, 30));
         let mut v = events_json_value(&events);
         let rollback = polymorph_review::RollbackReport {
             restored: vec!["a.rs".into()],
@@ -6060,13 +7863,14 @@ mod tests {
     }
 
     fn git_out(dir: &std::path::Path, args: &[&str]) -> String {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .unwrap();
+        let out = polymorph_core::git_safe::git_std_command(
+            Some(dir),
+            &polymorph_core::env_scrub::EnvScrubPolicy::default(),
+        )
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
         assert!(out.status.success(), "git {args:?}: {out:?}");
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
@@ -6184,6 +7988,7 @@ mod tests {
                 tool_calls: 0,
                 done: true,
                 data: Some(serde_json::json!({ "verdict_text": verdict })),
+                usage: None,
             })
         }
     }
@@ -6233,6 +8038,7 @@ mod tests {
                     "mutated_files": first,
                     "mutated_paths": mutated,
                 })),
+                usage: None,
             })
         }
     }
@@ -6476,6 +8282,13 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         let err = repo_relative(root, &outside.path().join("x.rs").to_string_lossy()).unwrap_err();
         assert!(err.to_string().contains("outside --repo"), "{err}");
+        for rel_escape in ["../secret.rs", "src/../../secret.rs", "src/../other/*.rs"] {
+            let err = repo_relative(root, rel_escape).unwrap_err();
+            assert!(
+                err.to_string().contains("outside --repo"),
+                "{rel_escape}: {err}"
+            );
+        }
         let parent = outside.path().join("wt");
         let err = open_drive_tree(outside.path(), &parent).await.unwrap_err();
         assert!(err.to_string().contains("is not a git repo"), "{err}");
@@ -6591,12 +8404,7 @@ mod tests {
                     status: "pending".to_string(),
                 }],
             },
-            DriveEvent::Budget {
-                rounds_used: 2,
-                rounds_max: 3,
-                tools_used: 4,
-                tools_max: 30,
-            },
+            DriveEvent::budget(2, 3, 4, 30),
             DriveEvent::ProofRound {
                 round: 1,
                 verdict: "disproved".to_string(),
@@ -6611,13 +8419,13 @@ mod tests {
                 solver_ms: 37,
                 certificate_digest: Some("sha256:a6e6".to_string()),
             },
-            DriveEvent::Proof {
-                verdict: "proved".to_string(),
-                class: None,
-                certificate_digest: Some("sha256:a6e6".to_string()),
-                summary: "all obligations discharged".to_string(),
-                certificate_source_present: Some(false),
-            },
+            DriveEvent::proof(
+                "proved".to_string(),
+                None,
+                Some("sha256:a6e6".to_string()),
+                "all obligations discharged".to_string(),
+                Some(false),
+            ),
             DriveEvent::Halted {
                 reason: "MaxIterations".to_string(),
             },
@@ -6662,6 +8470,8 @@ mod tests {
                 certificate_digest: None,
                 solver_ms: 41,
                 summary: "spec_bug: a real execution violates the property".into(),
+                trust_tier: "formal_deductive".into(),
+                backend: "smtlib2".into(),
             },
             ProofSummary {
                 verdict: "proved".into(),
@@ -6669,6 +8479,8 @@ mod tests {
                 certificate_digest: Some("sha256:a6e6".into()),
                 solver_ms: 37,
                 summary: "all obligations discharged".into(),
+                trust_tier: "formal_deductive".into(),
+                backend: "smtlib2".into(),
             },
         ];
         let v = events_json_value(&proof_events(&history, Some(false)));
@@ -6687,6 +8499,8 @@ mod tests {
         assert_eq!(arr[2]["verdict"], "proved");
         assert_eq!(arr[2]["certificate_digest"], "sha256:a6e6");
         assert_eq!(arr[2]["certificate_source_present"], false);
+        assert_eq!(arr[2]["trust_tier"], "formal_deductive");
+        assert_eq!(arr[2]["backend"], "smtlib2");
         let mut keys: Vec<&str> = arr[2]
             .as_object()
             .unwrap()
@@ -6697,13 +8511,921 @@ mod tests {
         assert_eq!(
             keys,
             vec![
+                "backend",
                 "certificate_digest",
                 "certificate_source_present",
                 "class",
                 "summary",
+                "trust_tier",
                 "type",
                 "verdict"
             ]
         );
+    }
+
+    #[test]
+    fn resolve_exit_maps_ok_runtime_typed_and_clap_errors() {
+        assert_eq!(resolve_exit_code(Ok(())), 0);
+        assert_eq!(resolve_exit_code(Err(anyhow::anyhow!("boom"))), 1);
+        assert_eq!(
+            resolve_exit_code(Err(CliExit::new(
+                CliExit::USAGE_OR_STRICT_CONFIG,
+                "untrusted key"
+            )
+            .into())),
+            2
+        );
+        assert_eq!(
+            resolve_exit_code(Err(
+                CliExit::new(CliExit::DRIVE_LOCK_BUSY, "lock busy").into()
+            )),
+            3
+        );
+        assert_eq!(
+            resolve_exit_code(Err(CliExit::new(
+                CliExit::ROLLBACK_JOURNAL_PRESENT,
+                "unrecovered journal"
+            )
+            .into())),
+            4
+        );
+        assert_eq!(resolve_exit_code(finish_exec(true)), 130);
+        let clap_bad = Cli::try_parse_from(["polymorph", "--no-such-flag"]).unwrap_err();
+        assert_eq!(resolve_exit_code(Err(clap_bad.into())), 2);
+        let clap_help = Cli::try_parse_from(["polymorph", "--help"]).unwrap_err();
+        assert_eq!(resolve_exit_code(Err(clap_help.into())), 0);
+    }
+
+    #[test]
+    fn no_process_exit_calls_in_cli_sources() {
+        let needle = concat!("process::", "exit(");
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut hits = Vec::new();
+        for entry in std::fs::read_dir(&src_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            for (idx, line) in text.lines().enumerate() {
+                let trimmed = line.trim_start();
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+                if trimmed.contains(needle) {
+                    hits.push(format!("{}:{}: {trimmed}", path.display(), idx + 1));
+                }
+            }
+        }
+        assert!(
+            hits.is_empty(),
+            "forbidden hard-exit calls found:\n{}",
+            hits.join("\n")
+        );
+    }
+
+    #[test]
+    fn mcp_flags_parse_with_allow_repo_and_no_verify_cmds() {
+        let cli = Cli::try_parse_from([
+            "polymorph",
+            "mcp",
+            "--allow-repo",
+            "/tmp/a",
+            "--allow-repo",
+            "/tmp/b",
+            "--no-verify-cmds",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Mcp {
+                allow_repo,
+                no_verify_cmds,
+            }) => {
+                assert_eq!(
+                    allow_repo,
+                    vec![
+                        std::path::PathBuf::from("/tmp/a"),
+                        std::path::PathBuf::from("/tmp/b"),
+                    ]
+                );
+                assert!(no_verify_cmds);
+            }
+            other => panic!("wrong command: {other:?}"),
+        }
+
+        let defaults = Cli::try_parse_from(["polymorph", "mcp"]).unwrap();
+        match defaults.command {
+            Some(Commands::Mcp {
+                allow_repo,
+                no_verify_cmds,
+            }) => {
+                assert!(allow_repo.is_empty());
+                assert!(!no_verify_cmds);
+            }
+            other => panic!("wrong command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn worktree_repo_flag_and_repo_alias_both_parse() {
+        let parse = |flag: &str| {
+            let cli = Cli::try_parse_from([
+                "polymorph",
+                "review",
+                "drive",
+                "--goal",
+                "g",
+                "--artifact-file",
+                "a.rs",
+                flag,
+                "/tmp/my-repo",
+            ])
+            .unwrap();
+            match cli.command {
+                Some(Commands::Review {
+                    cmd: ReviewCmd::Drive { args, .. },
+                }) => args.repo,
+                other => panic!("wrong command: {other:?}"),
+            }
+        };
+        assert_eq!(
+            parse("--worktree-repo"),
+            Some(std::path::PathBuf::from("/tmp/my-repo"))
+        );
+        assert_eq!(
+            parse("--repo"),
+            Some(std::path::PathBuf::from("/tmp/my-repo"))
+        );
+    }
+
+    #[test]
+    fn drive_spec_file_loads_leading_hyphen_fields_and_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec_path = dir.path().join("drive-spec.json");
+        let spec = polymorph_mcp::DriveSpecFile {
+            goal: "--leading-hyphen-goal".into(),
+            artifact_files: vec!["src/lib.rs".into(), "src/main.rs".into()],
+            diff_base: Some("--diff-base-ref".into()),
+            criteria: Some("-c leading criteria".into()),
+            verify_cmds: vec!["-v --check".into(), "cargo test".into()],
+            mode: "act".into(),
+            max_rounds: 4,
+            isolated_worktree: true,
+            lsp_error_gate: Some(true),
+            reviewer_tools: Some(true),
+            proof_request: Some("proof/req.json".into()),
+            edit_format: Some("str_replace".into()),
+            protect_tests: Some(true),
+            no_verify_cmds: false,
+        };
+        std::fs::write(&spec_path, serde_json::to_vec(&spec).unwrap()).unwrap();
+
+        let cli = Cli::try_parse_from([
+            "polymorph",
+            "review",
+            "drive",
+            "--drive-spec-file",
+            spec_path.to_str().unwrap(),
+            "--lock-held-by-parent",
+        ])
+        .unwrap();
+        let mut args = match cli.command {
+            Some(Commands::Review {
+                cmd: ReviewCmd::Drive { args, .. },
+            }) => args,
+            other => panic!("wrong command: {other:?}"),
+        };
+        assert!(args.lock_held_by_parent);
+        assert!(args.goal.is_none());
+        assert!(args.repo.is_none());
+
+        apply_drive_spec_file(&mut args).unwrap();
+        assert_eq!(args.repo, Some(std::env::current_dir().unwrap()));
+        assert!(!args.no_verify_cmds);
+        assert_eq!(args.goal.as_deref(), Some("--leading-hyphen-goal"));
+        assert_eq!(args.artifact_file, None);
+        assert_eq!(
+            args.artifact_files,
+            vec!["src/lib.rs".to_string(), "src/main.rs".to_string()]
+        );
+        assert_eq!(args.diff.as_deref(), Some("--diff-base-ref"));
+        assert_eq!(args.criteria, "-c leading criteria");
+        assert_eq!(
+            args.verify_cmd,
+            vec!["-v --check".to_string(), "cargo test".to_string()]
+        );
+        assert_eq!(args.mode, "act");
+        assert_eq!(args.max_rounds, 4);
+        assert!(args.lsp_error_gate);
+        assert!(args.reviewer_tools);
+        assert_eq!(
+            args.proof_request,
+            Some(std::path::PathBuf::from("proof/req.json"))
+        );
+        assert_eq!(
+            args.edit_format,
+            Some(polymorph_core::config::EditFormat::StrReplace)
+        );
+        assert!(args.protect_tests);
+
+        // Neither --goal nor --drive-spec-file must still fail with clap usage exit 2.
+        let err = Cli::try_parse_from(["polymorph", "review", "drive", "--artifact-file", "a.rs"])
+            .unwrap_err();
+        assert_eq!(resolve_exit_code(Err(err.into())), 2);
+
+        // Direct CLI --edit-format and --protect-tests flags also parse.
+        let cli = Cli::try_parse_from([
+            "polymorph",
+            "review",
+            "drive",
+            "--goal",
+            "g",
+            "--artifact-file",
+            "a.rs",
+            "--edit-format",
+            "hashline",
+            "--protect-tests",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Review {
+                cmd: ReviewCmd::Drive { args, .. },
+            }) => {
+                assert_eq!(
+                    args.edit_format,
+                    Some(polymorph_core::config::EditFormat::Hashline)
+                );
+                assert!(args.protect_tests);
+                assert!(!args.lock_held_by_parent);
+            }
+            other => panic!("wrong command: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn drive_exits_with_code_3_on_busy_lock_and_code_4_on_active_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // Busy lock -> exit code 3.
+        let _lock = polymorph_core::repo_lock::RepoLock::acquire(root).unwrap();
+        let args = repo_run_args(root, &["--artifact-file", "a.rs"]);
+        let err = run_review_drive(args, None, &polymorph_core::config::CliOverrides::default())
+            .await
+            .unwrap_err();
+        assert_eq!(resolve_exit_code(Err(err)), CliExit::DRIVE_LOCK_BUSY);
+
+        // Active rollback journal -> exit code 4 (bypass lock via lock_held_by_parent).
+        let mut args = repo_run_args(root, &["--artifact-file", "a.rs"]);
+        args.lock_held_by_parent = true;
+        let target = root.join("a.rs");
+        std::fs::write(&target, b"original\n").unwrap();
+        let ledger = polymorph_review::RestoreLedger::new(root.to_path_buf());
+        let call = serde_json::json!({ "path": "a.rs" });
+        ledger.before_mutation(root, "write", &call);
+        std::fs::write(&target, b"changed\n").unwrap();
+        ledger.after_mutation(root, "write", &call);
+        assert!(polymorph_review::restore::has_active_journal(root).unwrap());
+        let err = run_review_drive(args, None, &polymorph_core::config::CliOverrides::default())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            resolve_exit_code(Err(err)),
+            CliExit::ROLLBACK_JOURNAL_PRESENT
+        );
+    }
+
+    #[test]
+    fn drive_spec_no_verify_cmds_and_isolated_worktree_semantics() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec_path = dir.path().join("spec-legacy.json");
+        // Backward compatibility: omitting `no_verify_cmds` defaults to `false`.
+        let legacy_json = serde_json::json!({
+            "goal": "g",
+            "artifact_files": ["a.rs"],
+            "diff_base": null,
+            "criteria": null,
+            "verify_cmds": ["cargo test"],
+            "mode": "act",
+            "max_rounds": 2,
+            "isolated_worktree": true,
+            "lsp_error_gate": null,
+            "reviewer_tools": null,
+            "proof_request": null,
+            "edit_format": null,
+            "protect_tests": null
+        });
+        std::fs::write(&spec_path, serde_json::to_vec(&legacy_json).unwrap()).unwrap();
+        let explicit_repo = dir.path().join("explicit");
+        let mut args = repo_run_args(
+            &explicit_repo,
+            &["--drive-spec-file", spec_path.to_str().unwrap()],
+        );
+        apply_drive_spec_file(&mut args).unwrap();
+        // Existing explicit --worktree-repo is preserved.
+        assert_eq!(args.repo.as_deref(), Some(explicit_repo.as_path()));
+        assert!(!args.no_verify_cmds);
+        assert_eq!(
+            resolve_verify_cmds(args.no_verify_cmds, &args.verify_cmd, &["cfg".into()]),
+            vec!["cargo test".to_string()]
+        );
+
+        // `no_verify_cmds: true` suppresses both spec commands and config defaults.
+        let mut no_verify_json = legacy_json;
+        no_verify_json["no_verify_cmds"] = serde_json::json!(true);
+        let no_verify_spec = dir.path().join("spec-noverify.json");
+        std::fs::write(
+            &no_verify_spec,
+            serde_json::to_vec(&no_verify_json).unwrap(),
+        )
+        .unwrap();
+        let mut args2 = repo_run_args(
+            &explicit_repo,
+            &["--drive-spec-file", no_verify_spec.to_str().unwrap()],
+        );
+        apply_drive_spec_file(&mut args2).unwrap();
+        assert!(args2.no_verify_cmds);
+        assert!(args2.verify_cmd.is_empty());
+        assert!(
+            resolve_verify_cmds(args2.no_verify_cmds, &args2.verify_cmd, &["cfg-cmd".into()])
+                .is_empty()
+        );
+
+        // Direct CLI `--no-verify-cmds` suppresses config `[agent] verify_cmds`.
+        let mut cli_args = repo_run_args(
+            &explicit_repo,
+            &["--artifact-file", "a.rs", "--no-verify-cmds"],
+        );
+        cli_args.verify_cmd.clear();
+        assert!(cli_args.no_verify_cmds);
+        assert!(resolve_verify_cmds(
+            cli_args.no_verify_cmds,
+            &cli_args.verify_cmd,
+            &["cargo check".into()]
+        )
+        .is_empty());
+    }
+
+    #[tokio::test]
+    async fn prepare_live_loop_rejects_escaping_artifact_files_and_proof_request() {
+        let repo = repo_fixture();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_proof = outside.path().join("proof.json");
+        std::fs::write(&outside_proof, "{}").unwrap();
+
+        for bad in ["../secret.txt", "/etc/passwd", "C:\\Windows\\win.ini"] {
+            let args = repo_run_args(repo.path(), &["--artifact-files", bad]);
+            let err = prepare_live_loop(&args, &Default::default(), LoopEntry::default())
+                .await
+                .err()
+                .expect("expected escaping artifact_files error")
+                .to_string();
+            assert!(
+                err.contains("outside") || err.contains("relative") || err.contains("':'"),
+                "{bad}: unexpected error: {err}"
+            );
+        }
+
+        let abs_outside_proof = outside_proof.to_string_lossy().into_owned();
+        for bad_proof in ["../outside.json", abs_outside_proof.as_str()] {
+            let args = repo_run_args(
+                repo.path(),
+                &[
+                    "--artifact-file",
+                    "src/main.rs",
+                    "--proof-request",
+                    bad_proof,
+                ],
+            );
+            let err = prepare_live_loop(&args, &Default::default(), LoopEntry::default())
+                .await
+                .err()
+                .expect("expected escaping proof_request error")
+                .to_string();
+            assert!(
+                err.contains("--proof-request"),
+                "{bad_proof}: expected proof-request rejection, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn proof_target_artifacts_resolve_diff_and_globs_honestly() {
+        let repo = repo_fixture();
+        let root = repo.path();
+        std::fs::create_dir_all(root.join("specs")).unwrap();
+        std::fs::write(
+            root.join("specs/model.ais"),
+            "fn f() -> int { return 0; }\n",
+        )
+        .unwrap();
+        let smt = polymorph_ais::backend::BackendRegistry::resolve("ais-core", "smtlib2").unwrap();
+
+        // Pure `.ais` glob stays formal_deductive.
+        let ais_set = polymorph_review::ArtifactSet {
+            declared: vec!["specs/*.ais".into()],
+            diff_base: None,
+        };
+        let ais_targets = resolve_proof_target_artifacts(root, None, Some(&ais_set), None);
+        assert_eq!(
+            polymorph_review::proof_gate::effective_trust_tier(smt, &ais_targets),
+            polymorph_ais::cert::TrustTier::FormalDeductive
+        );
+
+        // `src/**` glob expands real files (and stays non-.ais even if empty) -> modelled.
+        let src_glob = polymorph_review::ArtifactSet {
+            declared: vec!["src/**".into()],
+            diff_base: None,
+        };
+        let src_targets = resolve_proof_target_artifacts(root, None, Some(&src_glob), None);
+        assert!(src_targets
+            .iter()
+            .any(|p| p.to_string_lossy().contains("src/main.rs")));
+        assert_eq!(
+            polymorph_review::proof_gate::effective_trust_tier(smt, &src_targets),
+            polymorph_ais::cert::TrustTier::Modelled
+        );
+
+        // Clean `--diff HEAD` on a repo tracking non-.ais files -> modelled.
+        let diff_set = polymorph_review::ArtifactSet {
+            declared: Vec::new(),
+            diff_base: Some("HEAD".into()),
+        };
+        let rendered = diff_set.render(root).unwrap();
+        let diff_targets =
+            resolve_proof_target_artifacts(root, None, Some(&diff_set), Some(&rendered.text));
+        assert_eq!(
+            polymorph_review::proof_gate::effective_trust_tier(smt, &diff_targets),
+            polymorph_ais::cert::TrustTier::Modelled
+        );
+    }
+
+    #[test]
+    fn local_backend_selects_six_tool_floor_unless_local_extra_tools() {
+        let loopback = polymorph_core::config::ProviderEntry {
+            id: "local_vllm".into(),
+            base_url: "http://127.0.0.1:8000/v1".into(),
+            models: vec!["my-coder".into()],
+            ..Default::default()
+        };
+        let keyed_loopback = polymorph_core::config::ProviderEntry {
+            id: "proxy".into(),
+            base_url: "http://127.0.0.1:9000/v1".into(),
+            api_key_env: Some("PROXY_API_KEY".into()),
+            models: vec!["proxied".into()],
+            ..Default::default()
+        };
+        let providers = vec![loopback, keyed_loopback];
+
+        assert!(is_local_backend("ollama::qwen2.5-coder:7b", &providers));
+        assert!(is_local_backend("local_vllm::my-coder", &providers));
+        assert!(!is_local_backend("proxy::proxied", &providers));
+        assert!(!is_local_backend(
+            "openrouter::qwen/qwen2.5-coder-32b-instruct",
+            &providers
+        ));
+
+        let lean = polymorph_tools::registry::v1_registry_for(
+            is_local_backend("ollama::qwen2.5-coder:7b", &providers),
+            false,
+        );
+        assert_eq!(
+            lean.names(),
+            vec!["bash", "edit", "glob", "grep", "read", "write"]
+        );
+        let expanded = polymorph_tools::registry::v1_registry_for(
+            is_local_backend("ollama::qwen2.5-coder:7b", &providers),
+            true,
+        );
+        assert!(expanded.len() > lean.len());
+    }
+
+    #[tokio::test]
+    async fn prepare_live_loop_rejects_escaping_artifact_file_with_set_flags() {
+        let repo = repo_fixture();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("outside.txt");
+        std::fs::write(&outside_file, "secret").unwrap();
+        let abs_outside = outside_file.to_string_lossy().into_owned();
+
+        for (extra, bad) in [
+            (vec!["--diff", "HEAD"], "../outside.txt"),
+            (vec!["--diff", "HEAD"], abs_outside.as_str()),
+            (vec!["--artifact-files", "src/main.rs"], "../outside.txt"),
+            (
+                vec!["--artifact-files", "src/main.rs"],
+                abs_outside.as_str(),
+            ),
+        ] {
+            let mut argv = vec!["--artifact-file", bad];
+            argv.extend(extra);
+            // With --worktree-repo, rebase_on_drive_tree rejects outside paths pre-spend.
+            let args = repo_run_args(repo.path(), &argv);
+            let err = prepare_live_loop(&args, &Default::default(), LoopEntry::default())
+                .await
+                .err()
+                .expect("expected escaping --artifact-file error in worktree set mode")
+                .to_string();
+            assert!(
+                err.contains("outside") || err.contains("relative") || err.contains("':'"),
+                "worktree {argv:?}: unexpected error: {err}"
+            );
+
+            // Without --worktree-repo, validate_artifact_entry on artifact_set.declared rejects pre-spend.
+            let mut direct_args = repo_run_args(repo.path(), &argv);
+            direct_args.repo = None;
+            let err = prepare_live_loop(&direct_args, &Default::default(), LoopEntry::default())
+                .await
+                .err()
+                .expect("expected escaping --artifact-file error in direct set mode")
+                .to_string();
+            assert!(
+                err.contains("--artifact-file")
+                    && (err.contains("outside") || err.contains("relative") || err.contains("':'")),
+                "direct {argv:?}: unexpected error: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rebase_on_drive_tree_rebases_in_repo_proof_request() {
+        let repo = repo_fixture();
+        let specs = repo.path().join("specs");
+        std::fs::create_dir_all(&specs).unwrap();
+        let abs_proof = specs.join("proof.json");
+        std::fs::write(&abs_proof, "{}").unwrap();
+        let canon_repo = std::fs::canonicalize(repo.path()).unwrap();
+        let canon_proof = canon_repo.join("specs").join("proof.json");
+
+        let wt_parent = tempfile::tempdir().unwrap();
+        let tree = open_drive_tree(repo.path(), wt_parent.path())
+            .await
+            .expect("open_drive_tree should succeed");
+        let (_, _, rebased) = rebase_on_drive_tree(&tree, None, None, Some(&canon_proof))
+            .expect("in-repo absolute proof_request should rebase");
+        let rebased_path = rebased.expect("rebased proof_request should be Some");
+        assert_eq!(rebased_path, std::path::PathBuf::from("specs/proof.json"));
+
+        let contained = polymorph_core::path_guard::contain_within(tree.path(), &rebased_path)
+            .expect("rebased proof_request should stay within drive worktree");
+        let canon_tree = std::fs::canonicalize(tree.path()).unwrap();
+        assert_eq!(
+            contained.as_path(),
+            canon_tree.join("specs").join("proof.json")
+        );
+
+        let outside = tempfile::tempdir().unwrap();
+        let outside_proof = outside.path().join("outside.json");
+        std::fs::write(&outside_proof, "{}").unwrap();
+        let err = rebase_on_drive_tree(&tree, None, None, Some(&outside_proof))
+            .expect_err("outside proof_request must fail")
+            .to_string();
+        assert!(
+            err.contains("--proof-request") && err.contains("outside"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ctrl_c_flushes_atomic_interrupted_events_json_and_valid_ledger_chain() {
+        struct StallOnRequest {
+            entered: std::sync::Arc<tokio::sync::Notify>,
+        }
+        impl wiremock::Respond for StallOnRequest {
+            fn respond(&self, _req: &wiremock::Request) -> wiremock::ResponseTemplate {
+                self.entered.notify_one();
+                wiremock::ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_secs(30))
+                    .set_body_string("")
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let run_git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .current_dir(&repo_dir)
+                .args(args)
+                .status()
+                .expect("spawn git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run_git(&["init"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test User"]);
+        std::fs::write(
+            repo_dir.join("calc.py"),
+            "def add(a, b):\n    return a - b\n",
+        )
+        .unwrap();
+        run_git(&["add", "calc.py"]);
+        run_git(&["commit", "-m", "initial"]);
+
+        let mock = wiremock::MockServer::start().await;
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(StallOnRequest {
+                entered: entered.clone(),
+            })
+            .mount(&mock)
+            .await;
+
+        let user_cfg = dir.path().join("user.toml");
+        let proj_cfg = repo_dir.join(".polymorph").join("config.toml");
+        let cfg_text = format!(
+            r#"
+[policy]
+network_egress = "localhost_only"
+
+[[providers]]
+id = "ollama"
+base_url = "{}"
+models = ["ollama::qwen2.5-coder:7b"]
+
+[roles]
+default = ["ollama::qwen2.5-coder:7b"]
+review = ["ollama::qwen2.5-coder:7b"]
+act = ["ollama::qwen2.5-coder:7b"]
+plan = ["ollama::qwen2.5-coder:7b"]
+"#,
+            mock.uri()
+        );
+        std::fs::write(&user_cfg, cfg_text).unwrap();
+        let config_paths = polymorph_core::config::ConfigPaths {
+            user_config: user_cfg,
+            project_config: proj_cfg,
+            user_policy: None,
+            system_policy: None,
+            trust_store: Some(dir.path().join("trusted-repos.toml")),
+            repo_root: Some(repo_dir.clone()),
+        };
+
+        let events_path = dir.path().join("nested").join("dir").join("events.json");
+        let ledger_path = dir.path().join("nested").join("dir").join("ledger.jsonl");
+        let args = Box::new(ReviewRunArgs {
+            goal: Some("fix add function".to_string()),
+            artifact_file: Some(std::path::PathBuf::from("calc.py")),
+            artifact_files: Vec::new(),
+            diff: None,
+            criteria: String::new(),
+            mode: "act".to_string(),
+            scope: None,
+            repo: Some(repo_dir.clone()),
+            drive_spec_file: None,
+            review_pack: std::path::PathBuf::from(DEFAULT_REVIEW_PACK),
+            exec_pack: std::path::PathBuf::from(DEFAULT_EXEC_PACK),
+            plan_pack: std::path::PathBuf::from(DEFAULT_PLAN_PACK),
+            max_rounds: 2,
+            tools: false,
+            max_tool_rounds: 2,
+            lsp_error_gate: false,
+            proof_request: None,
+            reviewer_tools: false,
+            verify_cmd: Vec::new(),
+            verify_timeout_secs: None,
+            no_create_seed: true,
+            on_fail: Some("rollback".to_string()),
+            edit_format: None,
+            protect_tests: false,
+            allow_harness_edits: false,
+            allow_gitignore_edit: false,
+            receipt_out: None,
+            ledger: Some(ledger_path.clone()),
+            sarif_out: None,
+            attest_out: None,
+            signing_key: None,
+            no_verify_cmds: true,
+            lock_held_by_parent: false,
+        });
+
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            entered.notified().await;
+            cancel_trigger.cancel();
+        });
+
+        let err = run_review_drive_with_config_paths(
+            args,
+            Some(events_path.clone()),
+            &polymorph_core::config::CliOverrides::default(),
+            &polymorph_core::config::TrustOptions::default(),
+            true,
+            Some(cancel),
+            &config_paths,
+        )
+        .await
+        .expect_err("cancelled production drive must return INTERRUPTED exit error");
+        let exit = err
+            .downcast_ref::<CliExit>()
+            .unwrap_or_else(|| panic!("must return CliExit::INTERRUPTED, got: {err:#}"));
+        assert_eq!(exit.code, CliExit::INTERRUPTED);
+
+        // Verify events.json exists, has interrupted halted event, and zero stray temp files.
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&events_path).unwrap()).unwrap();
+        let evs = parsed.as_array().expect("events.json must be array");
+        assert!(
+            evs.iter()
+                .any(|e| e["type"] == "halted" && e["reason"] == "interrupted"),
+            "expected halted/interrupted event in {parsed}"
+        );
+        for entry in std::fs::read_dir(events_path.parent().unwrap()).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().to_string();
+            assert!(!name.starts_with(".tmp"), "stray temp file: {name}");
+        }
+
+        // Verify ledger chain is valid and ends in interrupted.
+        ledger::run_ledger(ledger::LedgerCmd::Verify {
+            file: ledger_path.clone(),
+            pubkey: None,
+            attest: None,
+            json: false,
+        })
+        .expect("interrupted ledger must verify cleanly");
+        let stream = ledger::load_events_or_ledger(&ledger_path).unwrap();
+        assert!(stream.interrupted.is_some());
+    }
+
+    #[test]
+    fn dual_model_role_pricing_sums_micros_across_different_models() {
+        let mut by_role = std::collections::BTreeMap::new();
+        // Exec: 1_000_000 prompt @ $2.00 + 500_000 completion @ $4.00 => $4.00 = 4_000_000 micros.
+        by_role.insert(
+            "fix".to_string(),
+            polymorph_core::TokenUsage::new(1_000_000, 500_000),
+        );
+        // Review: 2_000_000 prompt @ $0.50 + 1_000_000 completion @ $1.00 => $2.00 = 2_000_000 micros.
+        by_role.insert(
+            "review".to_string(),
+            polymorph_core::TokenUsage::new(2_000_000, 1_000_000),
+        );
+        let report = polymorph_review::LoopReport {
+            outcome: polymorph_review::Outcome::Passed { rounds: 1 },
+            rounds_log: Vec::new(),
+            surviving: Vec::new(),
+            usage: Some(polymorph_core::TokenUsage::new(3_000_000, 1_500_000)),
+            by_role,
+            tokens_estimated: false,
+        };
+        let role_pricing = RolePricing {
+            exec: Some((
+                polymorph_core::ModelPricing {
+                    cost_input_micros_per_mtok: Some(2_000_000),
+                    cost_output_micros_per_mtok: Some(4_000_000),
+                },
+                polymorph_core::CostSource::Catalog,
+            )),
+            review: Some((
+                polymorph_core::ModelPricing {
+                    cost_input_micros_per_mtok: Some(500_000),
+                    cost_output_micros_per_mtok: Some(1_000_000),
+                },
+                polymorph_core::CostSource::Catalog,
+            )),
+            advisor: None,
+        };
+        let (micros, display, source) = resolve_role_usage_cost(
+            &report.by_role,
+            report.usage,
+            &role_pricing,
+            None,
+            Some(polymorph_core::CostSource::Unpriced),
+        );
+        assert_eq!(micros, Some(6_000_000));
+        assert_eq!(display.as_deref(), Some("$6.000000"));
+        assert_eq!(source, Some(polymorph_core::CostSource::Catalog));
+
+        // Missing pricing for a role with non-zero tokens falls back to Unpriced.
+        let incomplete = RolePricing {
+            exec: role_pricing.exec,
+            review: None,
+            advisor: None,
+        };
+        let (micros, _, source) =
+            resolve_role_usage_cost(&report.by_role, report.usage, &incomplete, None, None);
+        assert_eq!(micros, None);
+        assert_eq!(source, Some(polymorph_core::CostSource::Unpriced));
+    }
+
+    #[test]
+    fn plan_drive_dual_model_pricing_updates_budget_and_ledger_cost() {
+        let mut by_role = std::collections::BTreeMap::new();
+        // Plan/fix: 1_000_000 prompt @ $3.00 + 500_000 completion @ $6.00 => $6.00 = 6_000_000 micros.
+        by_role.insert(
+            "fix".to_string(),
+            polymorph_core::TokenUsage::new(1_000_000, 500_000),
+        );
+        // Review: 2_000_000 prompt @ $0.25 + 1_000_000 completion @ $0.50 => $1.00 = 1_000_000 micros.
+        by_role.insert(
+            "review".to_string(),
+            polymorph_core::TokenUsage::new(2_000_000, 1_000_000),
+        );
+        let total_usage = polymorph_core::TokenUsage::new(3_000_000, 1_500_000);
+        let role_pricing = RolePricing {
+            exec: Some((
+                polymorph_core::ModelPricing {
+                    cost_input_micros_per_mtok: Some(3_000_000),
+                    cost_output_micros_per_mtok: Some(6_000_000),
+                },
+                polymorph_core::CostSource::Catalog,
+            )),
+            review: Some((
+                polymorph_core::ModelPricing {
+                    cost_input_micros_per_mtok: Some(250_000),
+                    cost_output_micros_per_mtok: Some(500_000),
+                },
+                polymorph_core::CostSource::Catalog,
+            )),
+            advisor: None,
+        };
+        assert_eq!(
+            role_pricing.single_fallback(),
+            (None, Some(polymorph_core::CostSource::Unpriced)),
+            "single fallback must report unpriced for differently priced models"
+        );
+
+        let mut events = vec![polymorph_drive::DriveEvent::budget_with_usage(
+            2,
+            2,
+            0,
+            0,
+            total_usage,
+            Some(false),
+            None,
+            None,
+            None,
+            by_role.clone(),
+        )];
+        let (cost_micros, cost_display, resolved_source) =
+            apply_plan_drive_budget_cost(&mut events, &by_role, Some(total_usage), &role_pricing);
+
+        assert_eq!(cost_micros, Some(7_000_000));
+        assert_eq!(cost_display.as_deref(), Some("$7.000000"));
+        assert_eq!(resolved_source, Some(polymorph_core::CostSource::Catalog));
+        match &events[0] {
+            polymorph_drive::DriveEvent::Budget {
+                estimated_cost_micros,
+                estimated_cost_usd_display,
+                cost_source,
+                by_role: ev_by_role,
+                ..
+            } => {
+                assert_eq!(*estimated_cost_micros, Some(7_000_000));
+                assert_eq!(estimated_cost_usd_display.as_deref(), Some("$7.000000"));
+                assert_eq!(*cost_source, Some(polymorph_core::CostSource::Catalog));
+                assert_eq!(ev_by_role.len(), 2);
+            }
+            other => panic!("expected Budget event, got {other:?}"),
+        }
+
+        let terminal = ledger::TerminalLedgerInfo {
+            verdict: "passed".to_string(),
+            reason: None,
+            artifacts: vec![],
+            usage: Some(total_usage),
+            estimated_cost_micros: cost_micros,
+            estimated_cost_usd_display: cost_display,
+            cost_source: resolved_source,
+            rollback_executed: false,
+            rollback_outcome: None,
+        };
+        assert_eq!(terminal.estimated_cost_micros, Some(7_000_000));
+        assert_eq!(
+            terminal.estimated_cost_usd_display.as_deref(),
+            Some("$7.000000")
+        );
+        assert_eq!(
+            terminal.cost_source,
+            Some(polymorph_core::CostSource::Catalog)
+        );
+    }
+
+    #[test]
+    fn doctor_offline_flag_parses_before_and_after_subcommand() {
+        let before = Cli::try_parse_from(["polymorph", "--offline", "doctor"]).unwrap();
+        assert!(before.offline);
+        let after = Cli::try_parse_from(["polymorph", "doctor", "--offline"]).unwrap();
+        assert!(after.offline);
+    }
+
+    #[test]
+    fn config_show_emits_trust_stripped_keys_and_policy_digest_comments() {
+        let loaded = polymorph_core::config::LoadedConfig {
+            config: polymorph_core::config::PolymorphConfig::default(),
+            trust: polymorph_core::config::ProjectConfigTrust::Untrusted,
+            config_sha256: "sha256:abcd".to_string(),
+            stripped_keys: vec!["agent.verify_cmds".to_string()],
+            policy_digest: Some("sha256:ef01".to_string()),
+            permission_layers: Vec::new(),
+        };
+        let out = format_config_show(&loaded).unwrap();
+        assert!(out.contains("# trust = Untrusted"));
+        assert!(out.contains("# config_sha256 = sha256:abcd"));
+        assert!(out.contains("# stripped_keys = agent.verify_cmds"));
+        assert!(out.contains("# policy_digest = sha256:ef01"));
+        // Output must remain valid TOML.
+        let _: toml::Value = toml::from_str(&out).expect("config show output must parse as TOML");
     }
 }

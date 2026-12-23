@@ -4,10 +4,11 @@
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 1.1.x   | :white_check_mark: |
+| 1.2.x   | :white_check_mark: |
+| 1.1.x   | :x:                |
 | 1.0.x   | :x:                |
 
-Fixes land in the latest 1.1 release; upgrade to it rather than expecting backports.
+Fixes land in the latest 1.2 release; upgrade to it rather than expecting backports.
 
 ## Reporting a Vulnerability
 
@@ -24,17 +25,25 @@ You will receive an acknowledgment within 72 hours and a coordinated remediation
 
 ## Security Model & Operating Boundaries
 
-1. **Permission Gate (`[permissions]`)**: Tool execution in agentic turns (`--tools`) is governed by `polymorph-tools::Gate`. Deny rules always take precedence over allow rules on matching prefixes (for example, `deny = ["bash:rm", "bash:git push"]`).
-2. **Read-Only Reviewer Boundary**: When `--reviewer-tools` is enabled, the reviewer turn uses a hardcoded harness allowlist (`read`, `grep`, `glob`, and read-only LSP queries) that ignores operator `allow` grants for mutating or shell tools (`write`, `edit`, `bash`, `mcp`) while still honoring operator `deny` rules and pre-hooks.
-3. **Credential Hygiene**: Provider API keys resolved via `api_key_cmd` or `CredentialPool` are redacted in `Debug` implementations and excluded from `tracing` events (enforced by the workspace grep-guard test in `polymorph-swe`). Turn briefs are redacted from the default log; see *Data Handling* below.
-4. **Worktree Isolation & Rollback**: Driving untrusted or risky changesets with `--repo <path>` isolates execution inside a temporary detached git worktree; in-place drives (`review drive --tools`) default to `--on-fail rollback`, restoring original bytes from pre-mutation snapshots on failure or cancellation. Neither is a sandbox; see *Execution boundary* below.
+1. **Trust-Gated Six-Layer Config & `LayeredGate` (`[permissions]`)**: Project config (`./.polymorph/config.toml`) is untrusted by default with strict default-deny allowlisting unless hash-pinned in `~/.config/polymorph/trusted-repos.toml` (`polymorph trust add`) or passed via `--trust-repo-config`. Tool execution in agentic turns (`--tools`) is evaluated conjunctively across `user`, `project`, `user_policy`, and `system_policy` layers; deny rules always beat allow rules across all layers.
+2. **Read-Only Reviewer Boundary & Prompt-Injection Framing**: When `--reviewer-tools` is enabled, the reviewer turn uses a hardcoded harness allowlist (`read`, `grep`, `glob`, and read-only LSP queries) while honoring operator `deny` rules and pre-hooks. Untrusted inputs are wrapped in per-turn 128-bit nonce tags, `cite_or_drop` fails closed, and `extract_verdict` accepts only strict single-object or single-fence JSON.
+3. **Non-Global Credential Hygiene & Private State Perms**: Provider API keys resolved via `api_key_cmd` or `CredentialPool` are attached per call with zero global `std::env::set_var` mutation, scrubbed from child processes, redacted in `Debug` implementations, and excluded from `tracing` events. On Unix, harness state directories and files (`sessions.db`, logs, spills, ledgers, `--drive-spec-file`, `.polymorph/active-rollback/`, `trusted-repos.toml`) use `0o700` / `0o600` permissions.
+4. **Worktree Isolation, Cross-Process Lock & Crash-Safe Rollback**: Driving with `--worktree-repo <DIR>` (alias `--repo`) isolates execution inside a temporary detached git worktree. In-place drives hold an exclusive `fs2` lock on `.polymorph/drive.lock` (exit `3` when busy) and persist an atomic crash-recovery journal under `.polymorph/active-rollback/` (exit `4` until cleared via `polymorph rollback recover | discard`). Neither is an OS sandbox; see *Execution boundary* below.
 
 ## Data Handling
 
 Polymorph runs locally. It ships no telemetry, no analytics and no hosted
-service. The only network calls are to the model providers configured in
-`[[providers]]` and, when `polymorph update-catalog` is run, to the model
-catalog at `models.dev`.
+service. Network calls are limited to:
+
+- Model providers configured in `[[providers]]`.
+- The model catalog at `models.dev`, when `polymorph update-catalog` is run.
+- An optional local or operator-configured [`serica`](https://github.com/walkthestars/serica)
+  HTTP instance under `[web]` (`web_search`, `web_extract`, and `read` URI schemes such as
+  `web://`, `https://`, `gh://`, `npm://`, and `arxiv://`; see
+  [docs/CONFIGURATION.md](docs/CONFIGURATION.md#9-web-search--uri-schemes-web)).
+
+For the full threat model and trust-boundary controls, see
+[docs/THREAT-MODEL.md](docs/THREAT-MODEL.md).
 
 ### What is written to disk
 
@@ -45,8 +54,13 @@ Harness state lives under `.polymorph/` in the drive's working directory:
 | `logs/` | Daily JSON logs: rounds, verdicts, tool outcomes, and turn-brief metadata | 7 daily files |
 | `sessions.db` | Chat and session history | Until deleted |
 | `attempts/` | Rollback archives of files a failed in-place drive changed | Until deleted |
+| `active-rollback/` | Atomic crash-recovery journal for an in-flight drive; cleared via `polymorph rollback recover\|discard` | Until recovered or discarded |
+| `drive.lock` | Cross-process advisory lock preventing concurrent in-place drives | Held for drive duration |
+| `ledger.jsonl` | Optional append-only hash-chained `ledger-v1` log when `--ledger` or `[agent] ledger_path` is set | Until deleted |
 | `tool-output/` | Command output that exceeded the inline limit | 200 files per workdir |
 | `backup-*/` | Pre-migration copy of the session database | Until deleted manually |
+
+On Unix, harness state directories and files use `0o700` / `0o600` permissions.
 
 Turn briefs carry the goal, the acceptance criteria and the artifact text;
 tool calls carry their arguments; verdict previews and dropped findings
@@ -84,14 +98,21 @@ redacted in `Debug` output, and never written to logs or session rows.
 ### Execution boundary
 
 `--tools` runs `bash` and `--verify-cmd` with the invoking user's privileges.
-`--repo` isolates a drive in a detached git worktree and `--on-fail rollback`
+`--worktree-repo` (alias `--repo`) isolates a drive in a detached git worktree and `--on-fail rollback`
 restores changed bytes, but neither is a sandbox: the process can read and
 write anything the user can. Run untrusted repositories in a container or a
 virtual machine.
 
-### Certificates
+### Certificates, Ledgers & Attestations
 
-An `ais-cert-v1` certificate carries the source file paths, the final
-annotations, and the SMT-LIB2 queries the proof used, together with their
-digests. It is designed to be re-checked, not to be published unread: treat it
-as source-derived material.
+Proof certificates (`ais-cert-v1` for `ais-core`/`smtlib2` and `ais-cert-v2`
+for native Rust `verus` and C `cbmc`) carry source file paths, annotations,
+pinned toolchain digests, soundness guard flags, and verification obligations.
+Treat certificates as source-derived material.
+
+Append-only `ledger-v1` JSONL files (`--ledger`) chain SHA-256 hashes over
+canonical sorted-key JSON records and flush atomically on `Ctrl-C`. Optional
+DSSE v1 / in-toto Statement v1 attestations (`--attest-out`) bind `receipt-v1`
+and `ledger_head_hash` with Ed25519 signatures (unsigned envelopes emit
+`signatures: []` and warn explicitly). Verify offline with
+`polymorph ledger verify <FILE> [--pubkey <PEM>] [--attest <DSSE>]`.

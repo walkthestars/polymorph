@@ -9,22 +9,138 @@
 //!   without a network.
 //!
 //! Path pins (`RoleRouter::chain_scoped`), 429 cooldown and restore
-//! (`fallback::Cooldowns`), credential pooling with one-attempt env injection
-//! (`ScopedEnv`), and the models.dev catalog are in this crate.
+//! (`fallback::Cooldowns`), credential pooling with per-request `AuthData`
+//! injection, the native Ollama `/api/chat` transport (`ollama_native`), and the
+//! models.dev catalog are in this crate.
 
 pub mod catalog;
 pub mod fallback;
+pub mod ollama_native;
 pub mod rules;
 
 pub use fallback::FallbackState;
 use futures::Stream;
 use polymorph_core::config::{
-    find_provider_for, resolve_all_api_keys, CredentialPool, PathPin, ProviderEntry,
+    find_provider_for, resolve_provider_keys, ConfigError, CredentialPool, PathPin, ProviderEntry,
 };
 use polymorph_core::Role;
 use std::pin::Pin;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
+
+/// Exact `verdict-v1` JSON Schema shared between native Ollama `format` and
+/// cloud `genai` `JsonSpec`. Omits `minimum`/`maximum` for OpenAI `strict: true`
+/// compatibility; range validation happens in Rust.
+pub const VERDICT_V1_SCHEMA: &str = r#"{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["verdict", "findings", "confidence"],
+  "properties": {
+    "verdict": { "type": "string", "enum": ["pass", "fail"] },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["severity", "file", "line", "issue", "proposed_fix"],
+        "properties": {
+          "severity": { "type": "string", "enum": ["P0", "P1", "P2", "P3"] },
+          "file": { "type": "string" },
+          "line": { "type": ["integer", "null"] },
+          "issue": { "type": "string" },
+          "proposed_fix": { "type": "string" }
+        }
+      }
+    },
+    "confidence": { "type": "number", "description": "Confidence in [0.0, 1.0]" }
+  }
+}"#;
+
+/// Parsed [`VERDICT_V1_SCHEMA`] JSON value.
+pub fn verdict_v1_schema() -> serde_json::Value {
+    serde_json::from_str(VERDICT_V1_SCHEMA).expect("VERDICT_V1_SCHEMA must be valid JSON")
+}
+
+/// [`genai::chat::JsonSpec`] wrapping [`VERDICT_V1_SCHEMA`] under the name
+/// `"verdict_v1"` for cloud structured-output reviewer turns.
+pub fn verdict_v1_json_spec() -> genai::chat::JsonSpec {
+    genai::chat::JsonSpec::new("verdict_v1", verdict_v1_schema())
+}
+
+/// Per-call request options forwarded to both the native Ollama transport and
+/// cloud `genai` adapters.
+#[derive(Debug, Clone, Default)]
+pub struct TurnRequestOptions {
+    pub response_format: Option<genai::chat::ChatResponseFormat>,
+    pub connect_timeout: Option<Duration>,
+    pub chunk_timeout: Option<Duration>,
+    pub num_ctx: Option<u32>,
+    pub max_output_tokens: Option<u32>,
+    pub temperature: Option<f64>,
+    pub seed: Option<i64>,
+    pub offline_egress: bool,
+}
+
+impl TurnRequestOptions {
+    /// Populate timeout and sampling overrides from a [`ProviderEntry`].
+    pub fn from_provider(entry: &ProviderEntry, offline_egress: bool) -> Self {
+        Self {
+            response_format: None,
+            connect_timeout: entry.connect_timeout_secs.map(Duration::from_secs),
+            chunk_timeout: entry.chunk_timeout_secs.map(Duration::from_secs),
+            num_ctx: entry.num_ctx,
+            max_output_tokens: entry.max_output_tokens,
+            temperature: entry.temperature,
+            seed: entry.seed,
+            offline_egress,
+        }
+    }
+}
+
+/// Build a hardened `reqwest::Client` for offline / localhost-only egress.
+///
+/// Disables system/env proxies (`.no_proxy()`) and refuses to follow HTTP
+/// redirects (`Policy::none()`). Shared between `ollama_native` and
+/// `genai::Client::builder().with_reqwest(...)`.
+pub fn build_offline_http_client() -> anyhow::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| anyhow::anyhow!("failed to build offline HTTP client: {e}"))
+}
+
+/// Validate a URL or URI string under strict offline / localhost-only egress.
+///
+/// Rejects `web://`, `gh://`, `npm://`, and `arxiv://` schemes, any non-`http`/
+/// `https` scheme, any URL containing userinfo, and any host outside exact
+/// loopback (`localhost`, `127.0.0.1`, `::1`).
+pub fn validate_offline_url(raw: &str) -> Result<url::Url, String> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for denied in ["web://", "gh://", "npm://", "arxiv://"] {
+        if lower.starts_with(denied) {
+            return Err(format!("offline mode denies '{denied}' URI scheme"));
+        }
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|e| format!("offline mode rejected invalid URL '{trimmed}': {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!(
+            "offline mode denies URL scheme '{}': only http/https loopback is allowed",
+            parsed.scheme()
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("offline mode denies URLs containing userinfo".to_string());
+    }
+    if !polymorph_core::config::is_loopback_url(&parsed) {
+        return Err(format!(
+            "offline mode denies non-loopback host in '{trimmed}'"
+        ));
+    }
+    Ok(parsed)
+}
 
 /// One screen of prompt-stability doctrine:
 /// the system prompt is built ONCE per call here and never mutated mid-stream.
@@ -237,35 +353,39 @@ pub struct StreamOutcome {
     pub usage: Option<TokenUsage>,
 }
 
-/// Token counts as the provider reported them for one streamed turn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct TokenUsage {
-    /// Input tokens (cache reads included, as the provider counts them).
-    pub prompt: u64,
-    /// Output tokens (reasoning included, as the provider counts them).
-    pub completion: u64,
-}
+/// Token counts re-exported from [`polymorph_core::TokenUsage`] so
+/// `polymorph-delegate`, `polymorph-review`, `polymorph-drive`, and
+/// `polymorph-swe` can thread usage without depending on `polymorph-llm`.
+pub use polymorph_core::TokenUsage;
 
-impl TokenUsage {
-    /// Read genai's captured usage. `None` unless the provider reported at
-    /// least one of the two counts.
-    pub fn from_genai(usage: &genai::chat::Usage) -> Option<Self> {
-        let count = |v: Option<i32>| v.and_then(|n| u64::try_from(n).ok());
-        let prompt = count(usage.prompt_tokens);
-        let completion = count(usage.completion_tokens);
-        if prompt.is_none() && completion.is_none() {
-            return None;
-        }
-        Some(Self {
-            prompt: prompt.unwrap_or(0),
-            completion: completion.unwrap_or(0),
-        })
+/// Read `genai`'s captured usage into [`TokenUsage`]. `None` unless the
+/// provider reported at least one of prompt or completion counts.
+pub fn token_usage_from_genai(usage: &genai::chat::Usage) -> Option<TokenUsage> {
+    let count = |v: Option<i32>| v.and_then(|n| u64::try_from(n).ok());
+    let prompt = count(usage.prompt_tokens);
+    let completion = count(usage.completion_tokens);
+    if prompt.is_none() && completion.is_none() {
+        return None;
     }
-
-    /// Prompt plus completion.
-    pub fn total(&self) -> u64 {
-        self.prompt.saturating_add(self.completion)
-    }
+    let cache_read = usage
+        .prompt_tokens_details
+        .as_ref()
+        .and_then(|d| count(d.cached_tokens));
+    let cache_write = usage
+        .prompt_tokens_details
+        .as_ref()
+        .and_then(|d| count(d.cache_creation_tokens));
+    let reasoning = usage
+        .completion_tokens_details
+        .as_ref()
+        .and_then(|d| count(d.reasoning_tokens));
+    Some(TokenUsage {
+        prompt: prompt.unwrap_or(0),
+        completion: completion.unwrap_or(0),
+        cache_read,
+        cache_write,
+        reasoning,
+    })
 }
 
 /// Typed failure of the [`drive_stream`] fold. Split so the managed loop can route upstream
@@ -341,7 +461,7 @@ pub async fn drive_stream(
                                return Err(DriveError::ToolCallsUnsupported);
                            }
                            Some(Ok(ChatStreamEvent::End(end))) => {
-                               let usage = end.captured_usage.as_ref().and_then(TokenUsage::from_genai);
+                               let usage = end.captured_usage.as_ref().and_then(token_usage_from_genai);
                                return Ok(StreamOutcome { text, aborted: false, rule_hit: None, usage });
                            }
                        }
@@ -391,7 +511,7 @@ pub async fn drive_stream_with_rules(
                         return Err(DriveError::ToolCallsUnsupported);
                     }
                     Some(Ok(ChatStreamEvent::End(end))) => {
-                        let usage = end.captured_usage.as_ref().and_then(TokenUsage::from_genai);
+                        let usage = end.captured_usage.as_ref().and_then(token_usage_from_genai);
                         return Ok(StreamOutcome { text, aborted: false, rule_hit: None, usage });
                     }
                 }
@@ -496,7 +616,7 @@ pub async fn drive_stream_collecting_tools(
                                    reasoning_content,
                                    aborted: false,
                                    rule_hit: None,
-                                   usage: end.captured_usage.as_ref().and_then(TokenUsage::from_genai),
+                                   usage: end.captured_usage.as_ref().and_then(token_usage_from_genai),
                                });
                            }
                        }
@@ -514,7 +634,8 @@ pub async fn drive_stream_collecting_tools_with_rules(
     sink: &mut dyn StreamSink,
     rules: &[rules::CompiledRule],
 ) -> Result<CollectedTurn, DriveError> {
-    drive_stream_collecting_tools_inner(stream, cancel, sink, rules, &[]).await
+    drive_stream_collecting_tools_inner(stream, cancel, sink, rules, &[], STREAM_CHUNK_TIMEOUT)
+        .await
 }
 
 async fn drive_stream_collecting_tools_inner(
@@ -523,6 +644,7 @@ async fn drive_stream_collecting_tools_inner(
     sink: &mut dyn StreamSink,
     rules: &[rules::CompiledRule],
     allowed_tools: &[&str],
+    chunk_timeout: Duration,
 ) -> Result<CollectedTurn, DriveError> {
     use futures::StreamExt;
     use genai::chat::ChatStreamEvent;
@@ -541,10 +663,10 @@ async fn drive_stream_collecting_tools_inner(
                     usage: None,
                 });
             }
-            event_res = tokio::time::timeout(STREAM_CHUNK_TIMEOUT, stream.next()) => {
+            event_res = tokio::time::timeout(chunk_timeout, stream.next()) => {
                 let event = match event_res {
                     Ok(e) => e,
-                    Err(_) => return Err(DriveError::TimedOut(STREAM_CHUNK_TIMEOUT)),
+                    Err(_) => return Err(DriveError::TimedOut(chunk_timeout)),
                 };
                 match event {
                     None => {
@@ -601,7 +723,7 @@ async fn drive_stream_collecting_tools_inner(
                             reasoning_content,
                             aborted: false,
                             rule_hit: None,
-                            usage: end.captured_usage.as_ref().and_then(TokenUsage::from_genai),
+                            usage: end.captured_usage.as_ref().and_then(token_usage_from_genai),
                         });
                     }
                 }
@@ -880,8 +1002,8 @@ fn extract_allowed_json_tool_calls(
     while pos < cleaned.len() {
         let ch = cleaned[pos..].chars().next().unwrap();
         if ch == '{' || ch == '[' {
-            let mut stream =
-                serde_json::Deserializer::from_str(&cleaned[pos..]).into_iter::<serde_json::Value>();
+            let mut stream = serde_json::Deserializer::from_str(&cleaned[pos..])
+                .into_iter::<serde_json::Value>();
             if let Some(Ok(val)) = stream.next() {
                 if let Some(mut parsed) = parse_allowed_json_value(&val, allowed_tools) {
                     let end = pos + stream.byte_offset();
@@ -940,6 +1062,10 @@ pub enum ChatError {
     /// The request succeeded but the stream fold failed. Never retried on another model: a new
     /// model would just repeat the same fold failure.
     StreamFold(String),
+    /// Explicit credential resolution failed (fail-closed, never falls back to ambient env).
+    KeyResolution(ConfigError),
+    /// Offline or localhost-only egress policy rejected the target endpoint.
+    OfflinePolicy(String),
 }
 
 impl std::fmt::Display for ChatError {
@@ -947,11 +1073,21 @@ impl std::fmt::Display for ChatError {
         match self {
             ChatError::Provider(e) => write!(f, "provider error: {e}"),
             ChatError::StreamFold(e) => write!(f, "stream error: {e}"),
+            ChatError::KeyResolution(e) => write!(f, "{e}"),
+            ChatError::OfflinePolicy(e) => write!(f, "offline egress denied: {e}"),
         }
     }
 }
 
-impl std::error::Error for ChatError {}
+impl std::error::Error for ChatError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ChatError::Provider(e) => Some(e),
+            ChatError::KeyResolution(e) => Some(e),
+            ChatError::StreamFold(_) | ChatError::OfflinePolicy(_) => None,
+        }
+    }
+}
 
 /// Typed failure of one fallback-loop attempt. Kept typed so the managed loop can match 429 per
 /// model (cooldown marking) instead of string-matching, and so tests can assert the exhaustion
@@ -982,62 +1118,94 @@ impl std::fmt::Display for FallbackError {
 
 impl std::error::Error for FallbackError {}
 
-/// Process-env guard for one attempt's key injection: sets `name=value`, restores the previous
-/// value (or removes the var) on drop — including on early return. Never logged; holds the value in
-/// memory only. Single-turn CLI scope: pools live in the caller's `FallbackState`, used from one
-/// task, so no cross-thread sharing by construction.
-struct ScopedEnv {
-    name: String,
-    prev: Option<String>,
+/// Returns `true` when `entry` explicitly configures any credential source.
+fn provider_has_key_source(entry: &ProviderEntry) -> bool {
+    let has_env = entry
+        .api_key_env
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let has_cmd = entry
+        .api_key_cmd
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    has_env || !entry.api_key_envs.is_empty() || has_cmd
 }
 
-impl ScopedEnv {
-    fn set(name: &str, value: &str) -> Self {
-        let prev = std::env::var(name).ok();
-        std::env::set_var(name, value);
-        Self {
-            name: name.to_string(),
-            prev,
-        }
-    }
-}
-
-impl Drop for ScopedEnv {
-    fn drop(&mut self) {
-        match &self.prev {
-            Some(v) => std::env::set_var(&self.name, v),
-            None => std::env::remove_var(&self.name),
-        }
-    }
-}
-
-/// Resolve + inject one attempt's key under the provider's `api_key_env`
-/// sink var. Returns the guard (drop restores), or `None` when injection
-/// doesn't apply: unmapped model, no sink var, resolution error, or empty
-/// pool — all keep ambient-env behavior. Resolution errors are traced (the
-/// attempt still runs; auth failure surfaces from the provider call).
-fn inject_provider_key(
+/// Resolve one attempt's API key without mutating the process environment.
+///
+/// Returns `Ok(None)` when the model has no matching provider entry or the
+/// entry configures no key source (keyless local provider). When an entry
+/// explicitly configures `api_key_cmd`, `api_key_env`, or `api_key_envs`, any
+/// resolution failure or empty result fails closed with
+/// [`ChatError::KeyResolution`] (never falling back to ambient env).
+fn resolve_attempt_auth(
     providers: &[ProviderEntry],
     state: &mut FallbackState,
     model: &str,
-) -> Option<ScopedEnv> {
-    let entry = find_provider_for(providers, model)?;
-    let sink = entry.api_key_env.as_deref()?;
-    let keys = match resolve_all_api_keys(entry) {
-        Ok(keys) => keys,
-        Err(e) => {
-            tracing::warn!(
-                provider = entry.id,
-                "key resolution failed, ambient env kept: {e}"
-            );
-            return None;
-        }
+) -> Result<Option<String>, ChatError> {
+    let Some(entry) = find_provider_for_model(providers, model) else {
+        return Ok(None);
     };
-    let key = state
-        .pool_for(&entry.id, CredentialPool::new(keys))
-        .next_key()?
-        .to_string();
-    Some(ScopedEnv::set(sink, &key))
+    if !provider_has_key_source(entry) {
+        return Ok(None);
+    }
+    let resolved = resolve_provider_keys(entry).map_err(ChatError::KeyResolution)?;
+    let Some(keys) = resolved.filter(|k| !k.is_empty()) else {
+        return Err(ChatError::KeyResolution(ConfigError::KeyResolutionError {
+            provider_id: entry.id.clone(),
+            detail: "configured key source resolved to no usable value".to_string(),
+        }));
+    };
+    let pool = state.pool_for(&entry.id, CredentialPool::new(keys));
+    match pool.next_key() {
+        Some(key) if !key.trim().is_empty() => Ok(Some(key.to_string())),
+        _ => Err(ChatError::KeyResolution(ConfigError::KeyResolutionError {
+            provider_id: entry.id.clone(),
+            detail: "credential pool produced no usable key".to_string(),
+        })),
+    }
+}
+
+/// Returns `true` when `base_url` points at a native Ollama `:11434` endpoint
+/// (not an explicit `/v1` OpenAI-compatible path).
+pub fn is_native_ollama_url(base_url: &str) -> bool {
+    let trimmed = base_url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    if parsed.port() != Some(11434) {
+        return false;
+    }
+    let path = parsed.path().trim_end_matches('/');
+    !path.ends_with("/v1")
+}
+
+/// Match a model against configured providers.
+///
+/// First tries exact model-name matching via [`find_provider_for`]. For
+/// `ollama::*` models, falls back to any `models.is_empty()` entry with
+/// `id == "ollama"` or a native Ollama `:11434` URL.
+pub fn find_provider_for_model<'a>(
+    providers: &'a [ProviderEntry],
+    model: &str,
+) -> Option<&'a ProviderEntry> {
+    find_provider_for(providers, model).or_else(|| {
+        if model.starts_with("ollama::") {
+            providers.iter().find(|p| {
+                p.models.is_empty() && (p.id == "ollama" || is_native_ollama_url(&p.base_url))
+            })
+        } else {
+            None
+        }
+    })
 }
 
 /// Models served on the Responses protocol surface (`/responses`, not
@@ -1132,12 +1300,11 @@ pub fn spec_for_model(model: &str, providers: &[ProviderEntry]) -> genai::ModelS
             });
         }
     }
-    // Ollama routing when a `[[providers]]` entry sets `base_url`: `/v1` uses
-    // OpenAI chat-completions; other URLs use native `/api/chat`.
+    // Ollama routing when a `[[providers]]` entry matches and sets `base_url`:
+    // `/v1` uses OpenAI chat-completions; other URLs use native `/api/chat`.
     if let Some(bare_ollama) = model.strip_prefix("ollama::") {
-        if let Some(entry) = find_provider_for(providers, model)
-            .or_else(|| providers.iter().find(|p| p.id == "ollama" && p.models.is_empty()))
-            .filter(|e| !e.base_url.is_empty())
+        if let Some(entry) =
+            find_provider_for_model(providers, model).filter(|e| !e.base_url.is_empty())
         {
             let trimmed = entry.base_url.trim_end_matches('/');
             let (kind, base) = if trimmed.ends_with("/v1") {
@@ -1179,7 +1346,7 @@ pub fn spec_for_model(model: &str, providers: &[ProviderEntry]) -> genai::ModelS
 
 /// Reasoning-effort level for model turns. Deliberate SUBSET of genai's nine variants:
 /// `Budget(u32)` needs a number (wrong shape for a string table); XHigh/Max/Minimal are unneeded at
-/// our tiers (stated, not hidden). Unknown names refuse loudly.
+/// Polymorph tiers. Unknown names refuse loudly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EffortLevel {
     Low,
@@ -1209,37 +1376,76 @@ impl EffortLevel {
     }
 }
 
-/// Thin wrapper over `genai::Client`. One client per process (cheap to clone:
-/// `Client` is internally `Arc`d — verified in genai source `client_types.rs`).
+/// Returns `true` only for OpenCode Go endpoints that require the
+/// `x-opencode-session` conversation header. Ollama and all other providers
+/// never receive this header.
+fn is_opencode_target(target: &genai::ServiceTarget) -> bool {
+    if matches!(
+        target.model.adapter_kind,
+        genai::adapter::AdapterKind::Ollama | genai::adapter::AdapterKind::OllamaCloud
+    ) {
+        return false;
+    }
+    if matches!(
+        target.model.adapter_kind,
+        genai::adapter::AdapterKind::OpenCodeGo
+    ) {
+        return true;
+    }
+    let (_, bare) = target.model.model_name.namespace_and_name();
+    if uses_responses_surface(bare) {
+        return true;
+    }
+    url::Url::parse(target.endpoint.base_url())
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .is_some_and(|host| host == "opencode.ai" || host.ends_with(".opencode.ai"))
+}
+
+fn strip_opencode_session_header(options: &mut genai::chat::ChatOptions) {
+    if let Some(existing) = options.extra_headers.take() {
+        let filtered: Vec<(String, String)> = existing
+            .iter()
+            .filter(|(k, _)| !k.eq_ignore_ascii_case("x-opencode-session"))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if !filtered.is_empty() {
+            options.extra_headers = Some(genai::Headers::from(filtered));
+        }
+    }
+}
+
+/// Thin wrapper over `genai::Client` and the native Ollama transport.
+/// One client per process (cheap to clone: both clients are internally `Arc`d).
 ///
-/// Carries optional request [`genai::chat::ChatOptions`] (currently: the
-/// `x-opencode-session` conversation header the OpenCode Go gateway REQUIRES —
-/// missing it is a 400 `MissingSessionID`, observed live 2026-09-07).
-/// Options flow through [`Self::stream_chat_typed_spec`], the single choke
-/// point every managed/single call funnels through, so one constructor
-/// covers all paths with zero signature churn.
+/// Carries optional request [`genai::chat::ChatOptions`] (including the
+/// `x-opencode-session` conversation header stripped on Ollama and non-OpenCode
+/// endpoints at dispatch time).
 #[derive(Debug, Clone, Default)]
 pub struct LlmClient {
     client: genai::Client,
+    http_client: reqwest::Client,
     options: Option<genai::chat::ChatOptions>,
+    offline_egress: bool,
 }
 
 impl LlmClient {
     pub fn new() -> Self {
         Self {
             client: genai::Client::default(),
+            http_client: reqwest::Client::default(),
             options: None,
+            offline_egress: false,
         }
     }
 
-    /// Client tagging every request with a stable conversation id via the
-    /// `x-opencode-session` header (Go gateway requirement, opencode.ai/docs/go
-    /// §"Where can I use it"; other providers ignore unknown headers).
-    /// One id per conversation: pass a session-store id for loops, or use
-    /// [`Self::with_fresh_conversation`] for one-shot `exec` turns.
+    /// Client tagging OpenCode Go requests with a stable conversation id via
+    /// the `x-opencode-session` header. Non-OpenCode and Ollama targets strip
+    /// this header per request before sending.
     pub fn with_conversation_id(id: &str) -> Self {
         Self {
             client: genai::Client::default(),
+            http_client: reqwest::Client::default(),
             options: Some(
                 genai::chat::ChatOptions::default()
                     .with_extra_headers(("x-opencode-session", id.to_string()))
@@ -1256,12 +1462,29 @@ impl LlmClient {
                     // tool paths both read them off the stream End.
                     .with_capture_usage(true),
             ),
+            offline_egress: false,
         }
     }
 
-    /// [`Self::with_conversation_id`] with a fresh v4 id (one-shot turns).
+    /// [`Self::with_conversation_id`] with a fresh random id (one-shot turns).
     pub fn with_fresh_conversation() -> Self {
         Self::with_conversation_id(&uuid::Uuid::new_v4().to_string())
+    }
+
+    /// Enforce offline / localhost-only egress using a shared `.no_proxy()` and
+    /// redirect-disabled `reqwest::Client` across both `ollama_native` and
+    /// `genai`.
+    pub fn with_offline_egress(self) -> anyhow::Result<Self> {
+        let shared = build_offline_http_client()?;
+        let client = genai::Client::builder()
+            .with_reqwest(shared.clone())
+            .build();
+        Ok(Self {
+            client,
+            http_client: shared,
+            options: self.options,
+            offline_egress: true,
+        })
     }
 
     /// Attach a reasoning-effort level to every request from this client,
@@ -1335,6 +1558,87 @@ impl LlmClient {
         sink: &mut dyn StreamSink,
         rules: &[rules::CompiledRule],
     ) -> Result<CollectedTurn, ChatError> {
+        self.stream_chat_messages_spec_with_opts(
+            spec,
+            system,
+            messages,
+            tools,
+            cancel,
+            sink,
+            rules,
+            &TurnRequestOptions::default(),
+        )
+        .await
+    }
+
+    /// Messages + tools variant accepting per-turn [`TurnRequestOptions`]
+    /// (`response_format`, timeouts, `num_ctx`, `temperature`, `seed`, and
+    /// `offline_egress`). Dispatches `AdapterKind::Ollama` through the native
+    /// `/api/chat` transport and all other targets through `genai`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn stream_chat_messages_spec_with_opts(
+        &self,
+        spec: genai::ModelSpec,
+        system: &str,
+        messages: Vec<genai::chat::ChatMessage>,
+        tools: Vec<genai::chat::Tool>,
+        cancel: &CancellationToken,
+        sink: &mut dyn StreamSink,
+        rules: &[rules::CompiledRule],
+        opts: &TurnRequestOptions,
+    ) -> Result<CollectedTurn, ChatError> {
+        self.stream_chat_messages_resolved_with_opts(
+            spec, system, messages, tools, cancel, sink, rules, opts, None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn stream_chat_messages_resolved_with_opts(
+        &self,
+        spec: genai::ModelSpec,
+        system: &str,
+        messages: Vec<genai::chat::ChatMessage>,
+        tools: Vec<genai::chat::Tool>,
+        cancel: &CancellationToken,
+        sink: &mut dyn StreamSink,
+        rules: &[rules::CompiledRule],
+        opts: &TurnRequestOptions,
+        explicit_bearer_key: Option<&str>,
+    ) -> Result<CollectedTurn, ChatError> {
+        let mut target = self
+            .client
+            .resolve_service_target(spec)
+            .await
+            .map_err(ChatError::Provider)?;
+        if let Some(key) = explicit_bearer_key.filter(|k| !k.is_empty()) {
+            target.auth = genai::resolver::AuthData::from_single(key);
+        }
+
+        let enforce_offline = self.offline_egress || opts.offline_egress;
+        let (genai_client, http_client) = if enforce_offline {
+            let endpoint_url = if target.endpoint.base_url().trim().is_empty()
+                && target.model.adapter_kind == genai::adapter::AdapterKind::Ollama
+            {
+                ollama_native::DEFAULT_OLLAMA_BASE_URL
+            } else {
+                target.endpoint.base_url()
+            };
+            validate_offline_url(endpoint_url).map_err(ChatError::OfflinePolicy)?;
+            if self.offline_egress {
+                (self.client.clone(), self.http_client.clone())
+            } else {
+                let shared = build_offline_http_client()
+                    .map_err(|e| ChatError::OfflinePolicy(e.to_string()))?;
+                let gc = genai::Client::builder()
+                    .with_reqwest(shared.clone())
+                    .build();
+                (gc, shared)
+            }
+        } else {
+            (self.client.clone(), self.http_client.clone())
+        };
+
         let allowed_tool_names: Vec<String> = tools
             .iter()
             .map(|t| match &t.name {
@@ -1343,54 +1647,123 @@ impl LlmClient {
             })
             .collect();
         let allowed_refs: Vec<&str> = allowed_tool_names.iter().map(String::as_str).collect();
+
+        if target.model.adapter_kind == genai::adapter::AdapterKind::Ollama {
+            let (_, bare_model) = target.model.model_name.namespace_and_name();
+            let mut effective_opts = opts.clone();
+            effective_opts.offline_egress = enforce_offline;
+            return ollama_native::stream_ollama_native(
+                &http_client,
+                target.endpoint.base_url(),
+                bare_model,
+                explicit_bearer_key,
+                system,
+                &messages,
+                &tools,
+                cancel,
+                sink,
+                rules,
+                &allowed_refs,
+                &effective_opts,
+            )
+            .await;
+        }
+
+        let model_iden = target.model.clone();
         let mut req = genai::chat::ChatRequest::from_system(system).append_messages(messages);
         if !tools.is_empty() {
             req = req.with_tools(tools);
         }
-        let res = tokio::time::timeout(
-            STREAM_CONNECT_TIMEOUT,
-            self.client
-                .exec_chat_stream(spec, req, self.options.as_ref()),
-        )
-        .await
-        .map_err(|_| {
-            ChatError::Provider(genai::Error::WebStream {
-                model_iden: genai::ModelIden::new(genai::adapter::AdapterKind::OpenAI, "timeout"),
-                cause: format!("stream connect timed out after {STREAM_CONNECT_TIMEOUT:?}"),
-                error: Box::new(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    format!("stream connect timed out after {STREAM_CONNECT_TIMEOUT:?}"),
-                )),
-            })
-        })?
-        .map_err(ChatError::Provider)?;
+
+        let mut chat_opts = self.options.clone().unwrap_or_default();
+        if !is_opencode_target(&target) {
+            strip_opencode_session_header(&mut chat_opts);
+        }
+        if let Some(rf) = &opts.response_format {
+            chat_opts.response_format = Some(rf.clone());
+        }
+        if let Some(temperature) = opts.temperature {
+            chat_opts.temperature = Some(temperature);
+        }
+        if let Some(seed) = opts.seed {
+            match u64::try_from(seed) {
+                Ok(seed_u64) => chat_opts.seed = Some(seed_u64),
+                Err(_) => {
+                    tracing::warn!(
+                        seed,
+                        model = %model_iden.model_name,
+                        "negative seed is unsupported on genai adapters; omitting"
+                    );
+                }
+            }
+        }
+        let pass_opts = if self.options.is_some()
+            || opts.response_format.is_some()
+            || opts.temperature.is_some()
+            || opts.seed.is_some()
+        {
+            Some(&chat_opts)
+        } else {
+            None
+        };
+
+        let connect_timeout = opts.connect_timeout.unwrap_or(STREAM_CONNECT_TIMEOUT);
+        let chunk_timeout = opts.chunk_timeout.unwrap_or(STREAM_CHUNK_TIMEOUT);
+
+        let res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                return Ok(CollectedTurn {
+                    text: String::new(),
+                    tool_calls: Vec::new(),
+                    reasoning_content: None,
+                    aborted: true,
+                    rule_hit: None,
+                    usage: None,
+                });
+            }
+            connect_res = tokio::time::timeout(
+                connect_timeout,
+                genai_client.exec_chat_stream(target, req, pass_opts),
+            ) => match connect_res {
+                Err(_) => {
+                    return Err(ChatError::Provider(genai::Error::WebStream {
+                        model_iden: model_iden.clone(),
+                        cause: format!("stream connect timed out after {connect_timeout:?}"),
+                        error: Box::new(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!("stream connect timed out after {connect_timeout:?}"),
+                        )),
+                    }));
+                }
+                Ok(r) => r.map_err(ChatError::Provider)?,
+            },
+        };
         drive_stream_collecting_tools_inner(
             Box::pin(res.stream),
             cancel,
             sink,
             rules,
             &allowed_refs,
+            chunk_timeout,
         )
         .await
-            .map_err(|e| match e {
-                // Upstream failures (either phase) are provider errors, so
-                // the fallback loop can match 429 structurally.
-                DriveError::Upstream(e) => ChatError::Provider(e),
-                DriveError::TimedOut(d) => ChatError::Provider(genai::Error::WebStream {
-                    model_iden: genai::ModelIden::new(
-                        genai::adapter::AdapterKind::OpenAI,
-                        "timeout",
-                    ),
-                    cause: format!("stream chunk timed out after {d:?}"),
-                    error: Box::new(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        format!("stream chunk timed out after {d:?}"),
-                    )),
-                }),
-                // Unreachable from the collecting fold (it gathers calls);
-                // kept for exhaustiveness.
-                DriveError::ToolCallsUnsupported => ChatError::StreamFold(e.to_string()),
-            })
+        .map_err(|e| match e {
+            // Upstream failures (either phase) are provider errors, so
+            // the fallback loop can match 429 structurally.
+            DriveError::Upstream(e) => ChatError::Provider(e),
+            DriveError::TimedOut(d) => ChatError::Provider(genai::Error::WebStream {
+                model_iden: model_iden.clone(),
+                cause: format!("stream chunk timed out after {d:?}"),
+                error: Box::new(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("stream chunk timed out after {d:?}"),
+                )),
+            }),
+            // Unreachable from the collecting fold (it gathers calls);
+            // kept for exhaustiveness.
+            DriveError::ToolCallsUnsupported => ChatError::StreamFold(e.to_string()),
+        })
     }
 
     /// anyhow-flavoured convenience over [`Self::stream_chat_typed`].
@@ -1407,9 +1780,12 @@ impl LlmClient {
             .map_err(|e| anyhow::anyhow!("chat request failed for model '{model}': {e}"))
     }
 
-    /// Single explicit-model turn with best-effort key injection: the provider mapped to `model`
-    /// donates one pool key under its `api_key_env` sink var for this call only; unmapped models
-    /// keep the pre-D ambient-env path. Used by `exec --model` (operator override).
+    /// Single explicit-model turn with per-request credential resolution.
+    ///
+    /// Resolves any configured provider key directly into the `ServiceTarget`
+    /// (or native Ollama `Authorization` header) without mutating the process
+    /// environment. Fails closed with [`ChatError::KeyResolution`] if an entry
+    /// configures a key source that fails or yields empty output.
     #[allow(clippy::too_many_arguments)]
     pub async fn stream_chat_single(
         &self,
@@ -1421,20 +1797,23 @@ impl LlmClient {
         cancel: &CancellationToken,
         sink: &mut dyn StreamSink,
     ) -> anyhow::Result<StreamOutcome> {
-        // Bare names resolve through configured providers first, so
-        // `exec --model glm-5.3` rides a claiming entry instead of failing
-        // closed on the bare name's inferred adapter.
         let model = polymorph_core::config::qualify_model(providers, model);
-        let _injected = inject_provider_key(providers, state, &model);
-        self.stream_chat_typed_spec(
-            spec_for_model(&model, providers),
-            system,
-            prompt,
-            cancel,
-            sink,
-        )
-        .await
-        .map_err(|e| anyhow::anyhow!("chat request failed for model '{model}': {e}"))
+        let turn = self
+            .stream_chat_messages_single(
+                providers,
+                state,
+                &model,
+                system,
+                &[genai::chat::ChatMessage::user(prompt)],
+                &[],
+                cancel,
+                sink,
+                &[],
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("chat request failed for model '{model}': {e}"))?;
+        without_tool_calls(turn)
+            .map_err(|e| anyhow::anyhow!("chat request failed for model '{model}': {e}"))
     }
 
     /// Stream with role-chain fallback: try each model in order, advancing past rate-limited
@@ -1548,13 +1927,12 @@ impl LlmClient {
         }))
     }
 
-    /// Managed fallback: cooldown-skipping + per-provider credential pools + one-attempt env
-    /// injection, over an optional path scope (pins select the chain). `state` persists across
-    /// calls in the process (cooldowns restore by time; pool cursors keep rotating). Injection is
-    /// best-effort and process-local: the resolved key is exported under the provider's
-    /// `api_key_env` name for ONE attempt ([`ScopedEnv`] restores afterwards); unmapped providers,
-    /// missing sink vars, empty pools, or resolution errors keep ambient-env behavior (traced,
-    /// never fatal to the attempt).
+    /// Managed fallback: cooldown-skipping + per-provider credential pools + per-request
+    /// auth injection, over an optional path scope (pins select the chain). `state` persists across
+    /// calls in the process (cooldowns restore by time; pool cursors keep rotating). Credentials
+    /// are resolved per attempt and injected directly on the resolved target or native Ollama
+    /// header without mutating the process environment; entries with configured key sources fail
+    /// closed on resolution errors.
     #[allow(clippy::too_many_arguments)]
     pub async fn stream_chat_managed(
         &self,
@@ -1644,11 +2022,8 @@ impl LlmClient {
     }
 
     /// Managed messages variant: THE 429/cooldown/fallback loop (moved body,
-    /// same bail strings), over an explicit history + tools. The string
-    /// `stream_chat_managed` delegates here; the existing suite
-    /// covers this loop through that delegation.
+    /// same bail strings), over an explicit history + tools.
     #[allow(clippy::too_many_arguments)]
-    /// `rules` ride to the per-model attempts.
     pub async fn stream_chat_managed_messages(
         &self,
         router: &RoleRouter,
@@ -1662,6 +2037,40 @@ impl LlmClient {
         cancel: &CancellationToken,
         sink: &mut dyn StreamSink,
         rules: &[rules::CompiledRule],
+    ) -> anyhow::Result<(CollectedTurn, String)> {
+        self.stream_chat_managed_messages_with_opts(
+            router,
+            providers,
+            state,
+            role,
+            scope,
+            system,
+            messages,
+            tools,
+            cancel,
+            sink,
+            rules,
+            &TurnRequestOptions::default(),
+        )
+        .await
+    }
+
+    /// Managed messages variant accepting per-turn [`TurnRequestOptions`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn stream_chat_managed_messages_with_opts(
+        &self,
+        router: &RoleRouter,
+        providers: &[ProviderEntry],
+        state: &mut FallbackState,
+        role: Role,
+        scope: Option<&str>,
+        system: &str,
+        messages: &[genai::chat::ChatMessage],
+        tools: &[genai::chat::Tool],
+        cancel: &CancellationToken,
+        sink: &mut dyn StreamSink,
+        rules: &[rules::CompiledRule],
+        opts: &TurnRequestOptions,
     ) -> anyhow::Result<(CollectedTurn, String)> {
         // Per-role reasoning effort: resolved ONCE per managed call (not per attempt —
         // cooldown/fallback labels stay consistent), parsed strictly (unknown names fail the turn).
@@ -1692,8 +2101,8 @@ impl LlmClient {
             const MAX_TRANSIENT_RETRIES: u32 = 2;
             loop {
                 match eff_client
-                    .stream_chat_messages_single(
-                        providers, state, model, system, messages, tools, cancel, sink, rules,
+                    .stream_chat_messages_single_with_opts(
+                        providers, state, model, system, messages, tools, cancel, sink, rules, opts,
                     )
                     .await
                 {
@@ -1742,8 +2151,7 @@ impl LlmClient {
         }
     }
 
-    /// One messages attempt with best-effort key injection: the mapped provider donates one pool
-    /// key under its sink var for this call only.
+    /// One messages attempt with per-request credential resolution (no global env mutation).
     #[allow(clippy::too_many_arguments)]
     pub async fn stream_chat_messages_single(
         &self,
@@ -1757,9 +2165,61 @@ impl LlmClient {
         sink: &mut dyn StreamSink,
         rules: &[rules::CompiledRule],
     ) -> Result<CollectedTurn, ChatError> {
-        // Guard drops (restoring env) at the end of the attempt.
-        let _injected = inject_provider_key(providers, state, model);
-        self.stream_chat_messages_spec(
+        self.stream_chat_messages_single_with_opts(
+            providers,
+            state,
+            model,
+            system,
+            messages,
+            tools,
+            cancel,
+            sink,
+            rules,
+            &TurnRequestOptions::default(),
+        )
+        .await
+    }
+
+    /// One messages attempt accepting per-turn [`TurnRequestOptions`], merging
+    /// provider defaults when the caller leaves individual option fields unset.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn stream_chat_messages_single_with_opts(
+        &self,
+        providers: &[ProviderEntry],
+        state: &mut FallbackState,
+        model: &str,
+        system: &str,
+        messages: &[genai::chat::ChatMessage],
+        tools: &[genai::chat::Tool],
+        cancel: &CancellationToken,
+        sink: &mut dyn StreamSink,
+        rules: &[rules::CompiledRule],
+        opts: &TurnRequestOptions,
+    ) -> Result<CollectedTurn, ChatError> {
+        let explicit_key = resolve_attempt_auth(providers, state, model)?;
+        let mut effective_opts = opts.clone();
+        if let Some(entry) = find_provider_for_model(providers, model) {
+            if effective_opts.connect_timeout.is_none() {
+                effective_opts.connect_timeout =
+                    entry.connect_timeout_secs.map(Duration::from_secs);
+            }
+            if effective_opts.chunk_timeout.is_none() {
+                effective_opts.chunk_timeout = entry.chunk_timeout_secs.map(Duration::from_secs);
+            }
+            if effective_opts.num_ctx.is_none() {
+                effective_opts.num_ctx = entry.num_ctx;
+            }
+            if effective_opts.max_output_tokens.is_none() {
+                effective_opts.max_output_tokens = entry.max_output_tokens;
+            }
+            if effective_opts.temperature.is_none() {
+                effective_opts.temperature = entry.temperature;
+            }
+            if effective_opts.seed.is_none() {
+                effective_opts.seed = entry.seed;
+            }
+        }
+        self.stream_chat_messages_resolved_with_opts(
             spec_for_model(model, providers),
             system,
             messages.to_vec(),
@@ -1767,6 +2227,8 @@ impl LlmClient {
             cancel,
             sink,
             rules,
+            &effective_opts,
+            explicit_key.as_deref(),
         )
         .await
     }
@@ -2160,24 +2622,80 @@ mod tests {
     }
 
     #[test]
-    fn scoped_env_restores_previous_or_removes() {
-        // Unique names: llm tests share one process env.
-        let name = "POLYMORPH_TEST_SCOPED_A";
-        std::env::set_var(name, "orig");
-        {
-            let _g = ScopedEnv::set(name, "temp");
-            assert_eq!(std::env::var(name).unwrap(), "temp");
-        }
-        assert_eq!(std::env::var(name).unwrap(), "orig");
-        std::env::remove_var(name);
+    fn resolve_attempt_auth_fails_closed_and_rotates_without_env_mutation() {
+        use polymorph_core::config::ProviderEntry;
+        let sink = "POLYMORPH_TEST_NO_INJECT_SINK";
+        let src_a = "POLYMORPH_TEST_RESOLVE_SRC_A";
+        let src_b = "POLYMORPH_TEST_RESOLVE_SRC_B";
+        std::env::remove_var(sink);
+        std::env::set_var(src_a, "test-key-alpha");
+        std::env::set_var(src_b, "test-key-beta");
+        let entry = ProviderEntry {
+            id: "pool-provider".into(),
+            api_key_env: Some(sink.into()),
+            api_key_envs: vec![src_a.into(), src_b.into()],
+            models: vec!["m-pool".into()],
+            ..Default::default()
+        };
+        let providers = vec![entry];
+        let mut state = FallbackState::new(Duration::ZERO);
 
-        let absent = "POLYMORPH_TEST_SCOPED_ABSENT_XYZ";
-        std::env::remove_var(absent);
-        {
-            let _g = ScopedEnv::set(absent, "temp");
-            assert_eq!(std::env::var(absent).unwrap(), "temp");
-        }
-        assert!(std::env::var(absent).is_err());
+        let k1 = resolve_attempt_auth(&providers, &mut state, "m-pool").unwrap();
+        let k2 = resolve_attempt_auth(&providers, &mut state, "m-pool").unwrap();
+        let k3 = resolve_attempt_auth(&providers, &mut state, "m-pool").unwrap();
+        assert_eq!(k1.as_deref(), Some("test-key-alpha"));
+        assert_eq!(k2.as_deref(), Some("test-key-beta"));
+        assert_eq!(k3.as_deref(), Some("test-key-alpha"));
+        // Sink env var must never be mutated.
+        assert!(std::env::var(sink).is_err());
+
+        // Unmapped model and keyless provider return None without error.
+        assert_eq!(
+            resolve_attempt_auth(&providers, &mut state, "unmapped").unwrap(),
+            None
+        );
+        let keyless = vec![ProviderEntry {
+            id: "ollama".into(),
+            base_url: "http://127.0.0.1:11434".into(),
+            ..Default::default()
+        }];
+        assert_eq!(
+            resolve_attempt_auth(&keyless, &mut state, "ollama::qwen3:8b").unwrap(),
+            None
+        );
+
+        // Missing configured key source fails closed with ConfigError::KeyResolutionError.
+        let missing = vec![ProviderEntry {
+            id: "broken-env".into(),
+            api_key_env: Some("POLYMORPH_TEST_DEFINITELY_MISSING_KEY".into()),
+            models: vec!["m-broken".into()],
+            ..Default::default()
+        }];
+        let err = resolve_attempt_auth(&missing, &mut state, "m-broken").unwrap_err();
+        assert!(matches!(
+            err,
+            ChatError::KeyResolution(ConfigError::KeyResolutionError { .. })
+        ));
+
+        // Failing api_key_cmd also fails closed with KeyResolutionError.
+        let bad_cmd = vec![ProviderEntry {
+            id: "broken-cmd".into(),
+            api_key_cmd: Some(if cfg!(windows) {
+                "exit /b 1".into()
+            } else {
+                "exit 1".into()
+            }),
+            models: vec!["m-cmd".into()],
+            ..Default::default()
+        }];
+        let err = resolve_attempt_auth(&bad_cmd, &mut state, "m-cmd").unwrap_err();
+        assert!(matches!(
+            err,
+            ChatError::KeyResolution(ConfigError::KeyResolutionError { .. })
+        ));
+
+        std::env::remove_var(src_a);
+        std::env::remove_var(src_b);
     }
 
     #[test]
@@ -2200,35 +2718,6 @@ mod tests {
             vec!["base"]
         );
         assert_eq!(r.chain_scoped(Role::Default, None), vec!["base"]);
-    }
-
-    #[test]
-    fn inject_sets_sink_var_and_restores_on_drop() {
-        use polymorph_core::config::ProviderEntry;
-        // Unique names: llm tests share one process env.
-        let sink = "POLYMORPH_TEST_INJ_SINK";
-        let src = "POLYMORPH_TEST_INJ_SRC";
-        std::env::remove_var(sink);
-        std::env::set_var(src, "sekret");
-        let entry = ProviderEntry {
-            id: "p".into(),
-            api_key_env: Some(sink.into()),
-            api_key_envs: vec![src.into()],
-            models: vec!["m-inj".into()],
-            ..Default::default()
-        };
-        let providers = vec![entry];
-        let mut state = FallbackState::new(std::time::Duration::ZERO);
-        {
-            let guard = inject_provider_key(&providers, &mut state, "m-inj");
-            assert!(guard.is_some());
-            assert_eq!(std::env::var(sink).unwrap(), "sekret");
-        }
-        assert!(std::env::var(sink).is_err());
-        // Unmapped model: no injection, env untouched.
-        assert!(inject_provider_key(&providers, &mut state, "other").is_none());
-        assert!(std::env::var(sink).is_err());
-        std::env::remove_var(src);
     }
 
     /// Responses-surface routing table (Go `/responses` column): exact ids
@@ -2524,13 +3013,7 @@ data: [DONE]
             .await
             .expect("usage-bearing turn must fold");
         assert!(out.text.contains("counted"), "{}", out.text);
-        assert_eq!(
-            out.usage,
-            Some(TokenUsage {
-                prompt: 120,
-                completion: 30
-            })
-        );
+        assert_eq!(out.usage, Some(TokenUsage::new(120, 30)));
         assert_eq!(out.usage.unwrap().total(), 150);
     }
 
@@ -2567,17 +3050,31 @@ data: [DONE]
     #[test]
     fn token_usage_reads_genai_counts_and_refuses_an_empty_report() {
         let mut u = genai::chat::Usage::default();
-        assert_eq!(TokenUsage::from_genai(&u), None);
+        assert_eq!(token_usage_from_genai(&u), None);
         u.prompt_tokens = Some(10);
+        assert_eq!(token_usage_from_genai(&u), Some(TokenUsage::new(10, 0)));
+        u.completion_tokens = Some(-1);
+        assert_eq!(token_usage_from_genai(&u).unwrap().completion, 0);
+        u.completion_tokens = Some(25);
+        u.prompt_tokens_details = Some(genai::chat::PromptTokensDetails {
+            cached_tokens: Some(4),
+            cache_creation_tokens: Some(2),
+            ..Default::default()
+        });
+        u.completion_tokens_details = Some(genai::chat::CompletionTokensDetails {
+            reasoning_tokens: Some(9),
+            ..Default::default()
+        });
         assert_eq!(
-            TokenUsage::from_genai(&u),
+            token_usage_from_genai(&u),
             Some(TokenUsage {
                 prompt: 10,
-                completion: 0
+                completion: 25,
+                cache_read: Some(4),
+                cache_write: Some(2),
+                reasoning: Some(9),
             })
         );
-        u.completion_tokens = Some(-1);
-        assert_eq!(TokenUsage::from_genai(&u).unwrap().completion, 0);
     }
 
     /// Minimal OpenAI SSE stream: one content chunk + DONE.
@@ -2667,8 +3164,8 @@ data: [DONE]
 
     #[tokio::test]
     async fn wiremock_session_header_reaches_the_wire() {
-        // The OpenCode Go gateway 400s without x-opencode-session
-        // (MissingSessionID, observed live 2026-09-07): the mock demands it.
+        // OpenCode Go requests carry x-opencode-session; non-OpenCode and
+        // Ollama endpoints must never receive it.
         use wiremock::matchers::{header, method};
         use wiremock::{Mock, MockServer, ResponseTemplate};
         let server = MockServer::start().await;
@@ -2684,17 +3181,44 @@ data: [DONE]
         let client = LlmClient::with_conversation_id("test-session");
         let cancel = CancellationToken::new();
         let mut sink = String::new();
+        let opencode_spec = genai::ModelSpec::from_target(genai::ServiceTarget {
+            endpoint: genai::resolver::Endpoint::from_owned(format!("{}/", server.uri())),
+            auth: genai::resolver::AuthData::from_single("test-key-alpha"),
+            model: genai::ModelIden::new(genai::adapter::AdapterKind::OpenCodeGo, "w-sess"),
+        });
         let outcome = client
-            .stream_chat_typed_spec(
-                mock_spec(&server, "w-sess"),
-                "sys",
-                "hi",
-                &cancel,
-                &mut sink,
-            )
+            .stream_chat_typed_spec(opencode_spec, "sys", "hi", &cancel, &mut sink)
             .await
             .unwrap();
         assert!(outcome.text.contains("hello from mock"), "{outcome:?}");
+
+        // Plain OpenAI target on localhost must NOT receive x-opencode-session.
+        let plain_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(SSE_OK),
+            )
+            .mount(&plain_server)
+            .await;
+        let mut plain_sink = String::new();
+        client
+            .stream_chat_typed_spec(
+                mock_spec(&plain_server, "w-plain"),
+                "sys",
+                "hi",
+                &cancel,
+                &mut plain_sink,
+            )
+            .await
+            .unwrap();
+        let reqs = plain_server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert!(
+            !reqs[0].headers.contains_key("x-opencode-session"),
+            "non-OpenCode target must not receive x-opencode-session"
+        );
     }
 
     fn end_with_calls(calls: Vec<genai::chat::ToolCall>) -> genai::chat::ChatStreamEvent {
@@ -2818,7 +3342,7 @@ data: [DONE]
     }
 
     /// OpenAI SSE with a SPLIT tool call (two argument fragments): exercises
-    /// genai's real fragment emission plus our accumulation end to end.
+    /// genai's real fragment emission plus stream accumulation end to end.
     /// Bodies are machine-built (a hand-escaped first draft failed StreamParse
     /// on its own commas — programmatically generated JSON only).
     fn sse_tool_split() -> String {
@@ -3045,13 +3569,7 @@ data: [DONE]
         assert_eq!(turn.tool_calls.len(), 1);
         assert_eq!(turn.tool_calls[0].fn_name, "read");
         assert_eq!(turn.tool_calls[0].fn_arguments["path"], "a");
-        assert_eq!(
-            turn.usage,
-            Some(TokenUsage {
-                prompt: 17,
-                completion: 9
-            })
-        );
+        assert_eq!(turn.usage, Some(TokenUsage::new(17, 9)));
     }
 
     #[tokio::test]
@@ -3116,7 +3634,8 @@ data: [DONE]
         assert!(extract_fallback_tool_calls(&mut ignored_without_allowlist).is_empty());
         assert_eq!(ignored_without_allowlist, raw_bare);
 
-        let mut disallowed_name = "{\"name\": \"bash\", \"arguments\": {\"cmd\": \"ls\"}}".to_string();
+        let mut disallowed_name =
+            "{\"name\": \"bash\", \"arguments\": {\"cmd\": \"ls\"}}".to_string();
         assert!(
             extract_fallback_tool_calls_with_allowed(&mut disallowed_name, &["read", "edit"])
                 .is_empty()
@@ -3133,8 +3652,7 @@ data: [DONE]
         let mut fenced =
             "Applying patch:\n```json\n{\"name\": \"edit\", \"arguments\": {\"patch\": \"[foo.py#abcd]\"}}\n```\nDone."
                 .to_string();
-        let fenced_calls =
-            extract_fallback_tool_calls_with_allowed(&mut fenced, &["read", "edit"]);
+        let fenced_calls = extract_fallback_tool_calls_with_allowed(&mut fenced, &["read", "edit"]);
         assert_eq!(fenced_calls.len(), 1);
         assert_eq!(fenced_calls[0].fn_name, "edit");
         assert_eq!(fenced_calls[0].fn_arguments["patch"], "[foo.py#abcd]");
@@ -3147,5 +3665,1237 @@ data: [DONE]
                 .is_empty()
         );
         assert_eq!(verdict_text, verdict);
+    }
+
+    #[test]
+    fn spec_for_model_matches_ollama_wildcard_and_native_port() {
+        let by_port = vec![ProviderEntry {
+            id: "local-box".into(),
+            base_url: "http://127.0.0.1:11434".into(),
+            models: Vec::new(),
+            ..Default::default()
+        }];
+        match spec_for_model("ollama::qwen3-coder:30b", &by_port) {
+            genai::ModelSpec::Target(t) => {
+                assert_eq!(t.model.adapter_kind, genai::adapter::AdapterKind::Ollama);
+                assert_eq!(t.endpoint.base_url(), "http://127.0.0.1:11434/");
+                assert_eq!(t.model.model_name.as_str(), "qwen3-coder:30b");
+            }
+            other => panic!("expected Ollama target, got {other:?}"),
+        }
+        assert!(is_native_ollama_url("http://127.0.0.1:11434"));
+        assert!(is_native_ollama_url("http://localhost:11434/"));
+        assert!(!is_native_ollama_url("http://127.0.0.1:11434/v1"));
+        assert!(!is_native_ollama_url("http://127.0.0.1:8080"));
+    }
+
+    #[test]
+    fn verdict_v1_schema_has_strict_shape_and_no_min_max() {
+        let schema = verdict_v1_schema();
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["additionalProperties"], false);
+        assert!(schema.get("minimum").is_none());
+        assert!(schema.get("maximum").is_none());
+        let item = &schema["properties"]["findings"]["items"];
+        assert_eq!(item["additionalProperties"], false);
+        assert_eq!(
+            item["required"],
+            serde_json::json!(["severity", "file", "line", "issue", "proposed_fix"])
+        );
+        let conf = &schema["properties"]["confidence"];
+        assert!(conf.get("minimum").is_none());
+        assert!(conf.get("maximum").is_none());
+    }
+
+    #[tokio::test]
+    async fn concurrent_llm_turns_zero_set_var_and_scrubbed_child_and_git_env() {
+        use std::sync::Arc;
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Verify non-test production sources contain zero global env mutation calls.
+        for file in [
+            "lib.rs",
+            "ollama_native.rs",
+            "catalog.rs",
+            "fallback.rs",
+            "rules.rs",
+        ] {
+            let full = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src")
+                .join(file);
+            let src = std::fs::read_to_string(&full).unwrap();
+            let prod = src.split("#[cfg(test)]").next().unwrap_or(&src);
+            assert!(
+                !prod.contains("std::env::set_var") && !prod.contains("std::env::remove_var"),
+                "{file} must not mutate process environment in non-test code"
+            );
+            assert!(
+                !prod.contains("ScopedEnv"),
+                "{file} must not define or reference ScopedEnv"
+            );
+        }
+
+        let server_a = MockServer::start().await;
+        let server_b = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/chat"))
+            .and(header("authorization", "Bearer test-key-alpha"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/x-ndjson")
+                    .set_body_string(
+                        "{\"message\":{\"role\":\"assistant\",\"content\":\"from-a\"},\"done\":true,\"prompt_eval_count\":3,\"eval_count\":2}\n",
+                    ),
+            )
+            .mount(&server_a)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/chat"))
+            .and(header("authorization", "Bearer test-key-beta"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/x-ndjson")
+                    .set_body_string(
+                        "{\"message\":{\"role\":\"assistant\",\"content\":\"from-b\"},\"done\":true,\"prompt_eval_count\":4,\"eval_count\":5}\n",
+                    ),
+            )
+            .mount(&server_b)
+            .await;
+
+        let env_a = "POLYMORPH_CONCURRENT_TEST_ALPHA_KEY";
+        let env_b = "POLYMORPH_CONCURRENT_TEST_BETA_KEY";
+        std::env::set_var(env_a, "test-key-alpha");
+        std::env::set_var(env_b, "test-key-beta");
+
+        let providers_a = Arc::new(vec![ProviderEntry {
+            id: "alpha".into(),
+            base_url: server_a.uri(),
+            api_key_env: Some(env_a.into()),
+            models: vec!["ollama::model-a".into()],
+            ..Default::default()
+        }]);
+        let providers_b = Arc::new(vec![ProviderEntry {
+            id: "beta".into(),
+            base_url: server_b.uri(),
+            api_key_env: Some(env_b.into()),
+            models: vec!["ollama::model-b".into()],
+            ..Default::default()
+        }]);
+
+        let client = Arc::new(LlmClient::with_conversation_id("concurrent-test"));
+        let (res_a, res_b, env_check) = tokio::join!(
+            {
+                let c = Arc::clone(&client);
+                let p = Arc::clone(&providers_a);
+                async move {
+                    let mut st = FallbackState::default();
+                    let cancel = CancellationToken::new();
+                    let mut sink = String::new();
+                    c.stream_chat_messages_single(
+                        &p,
+                        &mut st,
+                        "ollama::model-a",
+                        "sys",
+                        &[genai::chat::ChatMessage::user("hi")],
+                        &[],
+                        &cancel,
+                        &mut sink,
+                        &[],
+                    )
+                    .await
+                }
+            },
+            {
+                let c = Arc::clone(&client);
+                let p = Arc::clone(&providers_b);
+                async move {
+                    let mut st = FallbackState::default();
+                    let cancel = CancellationToken::new();
+                    let mut sink = String::new();
+                    c.stream_chat_messages_single(
+                        &p,
+                        &mut st,
+                        "ollama::model-b",
+                        "sys",
+                        &[genai::chat::ChatMessage::user("hi")],
+                        &[],
+                        &cancel,
+                        &mut sink,
+                        &[],
+                    )
+                    .await
+                }
+            },
+            async move {
+                let policy = polymorph_core::env_scrub::EnvScrubPolicy::default()
+                    .with_extra_secret(env_a)
+                    .with_extra_secret(env_b);
+                let mut child = if cfg!(windows) {
+                    let mut cmd = tokio::process::Command::new("cmd");
+                    cmd.args([
+                        "/V:ON",
+                        "/C",
+                        &format!("if defined {env_a} (echo LEAK) else (if defined {env_b} (echo LEAK) else (echo CLEAN))"),
+                    ]);
+                    cmd
+                } else {
+                    let mut cmd = tokio::process::Command::new("sh");
+                    cmd.args([
+                        "-c",
+                        &format!("if [ -n \"${{{env_a}+x}}\" ] || [ -n \"${{{env_b}+x}}\" ]; then echo LEAK; else echo CLEAN; fi"),
+                    ]);
+                    cmd
+                };
+                policy.apply_tokio(&mut child);
+                let out = child.output().await.unwrap();
+                let child_status = String::from_utf8_lossy(&out.stdout).trim().to_string();
+
+                let mut git_cmd = std::process::Command::new("git");
+                policy.apply_std(&mut git_cmd);
+                let git_pairs = policy.scrub_current_env();
+                let git_has_secret = git_pairs.iter().any(|(k, _)| {
+                    let name = k.to_string_lossy();
+                    name.eq_ignore_ascii_case(env_a) || name.eq_ignore_ascii_case(env_b)
+                });
+                (child_status, git_has_secret)
+            }
+        );
+
+        std::env::remove_var(env_a);
+        std::env::remove_var(env_b);
+
+        assert_eq!(res_a.unwrap().text, "from-a");
+        assert_eq!(res_b.unwrap().text, "from-b");
+        assert_eq!(env_check.0, "CLEAN");
+        assert!(!env_check.1);
+
+        // Neither Ollama server should have received x-opencode-session.
+        for req in server_a
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .chain(server_b.received_requests().await.unwrap())
+        {
+            assert!(!req.headers.contains_key("x-opencode-session"));
+        }
+    }
+
+    #[tokio::test]
+    async fn ollama_native_sends_full_json_schema_format_num_ctx_temperature_seed_and_parses_ndjson_usage(
+    ) {
+        use genai::chat::{
+            ChatMessage, ChatResponseFormat, ContentPart, MessageContent, ToolCall, ToolResponse,
+        };
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let ndjson = concat!(
+            "{\"model\":\"qwen3-coder:30b\",\"message\":{\"role\":\"assistant\",\"content\":\"{\\\"verdict\\\":\\\"pass\\\",\\\"findings\\\":[],\\\"confidence\\\":0.9}\"},\"done\":false}\n",
+            "{\"model\":\"qwen3-coder:30b\",\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true,\"prompt_eval_count\":42,\"eval_count\":11}",
+        );
+        Mock::given(method("POST"))
+            .and(path("/api/chat"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/x-ndjson")
+                    .set_body_string(ndjson),
+            )
+            .mount(&server)
+            .await;
+
+        let providers = vec![ProviderEntry {
+            id: "ollama".into(),
+            base_url: server.uri(),
+            num_ctx: Some(32_768),
+            temperature: Some(0.2),
+            seed: Some(-7),
+            ..Default::default()
+        }];
+        let client = LlmClient::with_conversation_id("should-be-stripped");
+        let opts = TurnRequestOptions {
+            response_format: Some(ChatResponseFormat::JsonSpec(verdict_v1_json_spec())),
+            ..Default::default()
+        };
+        let messages = vec![
+            ChatMessage::user(MessageContent::from_parts(vec![
+                ContentPart::from_text("check"),
+                ContentPart::from_binary_base64("image/png", "YWJj", Some("shot.png".into())),
+            ])),
+            ChatMessage::assistant(MessageContent::from_parts(vec![
+                ContentPart::ReasoningContent("prior thinking".into()),
+                ContentPart::ToolCall(ToolCall {
+                    call_id: "c1".into(),
+                    fn_name: "read".into(),
+                    fn_arguments: serde_json::json!("{\"path\":\"a.rs\"}"),
+                    thought_signatures: None,
+                }),
+                ContentPart::ToolCall(ToolCall {
+                    call_id: "c2".into(),
+                    fn_name: "grep".into(),
+                    fn_arguments: serde_json::json!({"pattern": "fn main"}),
+                    thought_signatures: None,
+                }),
+            ])),
+            ChatMessage::tool(MessageContent::from_parts(vec![
+                ContentPart::ToolResponse(ToolResponse::new("c1", "file-body")),
+                ContentPart::ToolResponse(ToolResponse::new("c2", "match-body")),
+            ])),
+        ];
+        let mut state = FallbackState::default();
+        let cancel = CancellationToken::new();
+        let mut sink = String::new();
+        let turn = client
+            .stream_chat_messages_single_with_opts(
+                &providers,
+                &mut state,
+                "ollama::qwen3-coder:30b",
+                "sys",
+                &messages,
+                &[],
+                &cancel,
+                &mut sink,
+                &[],
+                &opts,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(turn.usage, Some(TokenUsage::new(42, 11)));
+        assert!(turn.text.contains("\"verdict\":\"pass\""));
+
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert!(!reqs[0].headers.contains_key("x-opencode-session"));
+        assert!(!reqs[0].headers.contains_key("authorization"));
+
+        let sent: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+        assert_eq!(sent["model"], "qwen3-coder:30b");
+        assert_eq!(sent["stream"], true);
+        assert_eq!(sent["format"], verdict_v1_schema());
+        assert_eq!(sent["options"]["num_ctx"], 32_768);
+        assert_eq!(
+            sent["options"]["num_predict"],
+            ollama_native::DEFAULT_OLLAMA_NUM_PREDICT
+        );
+        assert_eq!(sent["options"]["temperature"], 0.2);
+        assert_eq!(sent["options"]["seed"], -7);
+        assert!(sent.get("tools").is_none());
+
+        // Verify outgoing normalizations: base64 image, echoed thinking,
+        // JSON-string args normalized to object, multi-ToolResponse expanded
+        // with call_id -> fn_name fallback.
+        let msgs = sent["messages"].as_array().unwrap();
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs[1]["role"], "user");
+        assert_eq!(msgs[1]["images"], serde_json::json!(["YWJj"]));
+        assert_eq!(msgs[2]["role"], "assistant");
+        assert_eq!(msgs[2]["thinking"], "prior thinking");
+        assert_eq!(
+            msgs[2]["tool_calls"][0]["function"]["arguments"],
+            serde_json::json!({"path": "a.rs"})
+        );
+        assert_eq!(msgs[3]["role"], "tool");
+        assert_eq!(msgs[3]["tool_name"], "read");
+        assert_eq!(msgs[3]["content"], "file-body");
+        assert_eq!(msgs[4]["role"], "tool");
+        assert_eq!(msgs[4]["tool_name"], "grep");
+        assert_eq!(msgs[4]["content"], "match-body");
+
+        // Verify non-object outgoing tool-call arguments are rejected.
+        let bad_msgs = vec![ChatMessage::assistant(MessageContent::from_parts(vec![
+            ContentPart::ToolCall(ToolCall {
+                call_id: "bad".into(),
+                fn_name: "read".into(),
+                fn_arguments: serde_json::json!("[\"not-an-object\"]"),
+                thought_signatures: None,
+            }),
+        ]))];
+        let err = ollama_native::build_request_body(
+            "qwen3-coder:30b",
+            "sys",
+            &bad_msgs,
+            &[],
+            &TurnRequestOptions::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ChatError::StreamFold(_)));
+    }
+
+    #[tokio::test]
+    async fn ollama_native_strips_native_thinking_and_chunk_split_inline_think_tags_and_assigns_deterministic_call_ids(
+    ) {
+        use futures::stream;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Serve NDJSON across intentionally split TCP writes (splitting inside
+        // <think>, </think>, and multi-byte UTF-8).
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req_buf = vec![0u8; 4096];
+            let _ = socket.read(&mut req_buf).await;
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\n\r\n";
+            socket.write_all(header.as_bytes()).await.unwrap();
+
+            let full_ndjson = concat!(
+                "{\"message\":{\"role\":\"assistant\",\"thinking\":\"native-reason \"},\"done\":false}\n",
+                "{\"message\":{\"role\":\"assistant\",\"content\":\"<thi\"},\"done\":false}\n",
+                "{\"message\":{\"role\":\"assistant\",\"content\":\"nk>inline-reason</th\"},\"done\":false}\n",
+                "{\"message\":{\"role\":\"assistant\",\"content\":\"ink>visible café \"},\"done\":false}\n",
+                "{\"message\":{\"role\":\"assistant\",\"tool_calls\":[{\"function\":{\"name\":\"read\",\"arguments\":{\"path\":\"a\"}}},{\"function\":{\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"b\\\"}\"}}]},\"done\":false}\n",
+                "{\"message\":{\"role\":\"assistant\",\"tool_calls\":[{\"function\":{\"name\":\"grep\",\"arguments\":{\"pattern\":\"x\"}}}]},\"done\":false}\n",
+                "{\"message\":{\"role\":\"assistant\",\"content\":\"done\"},\"done\":true,\"prompt_eval_count\":10,\"eval_count\":5}\n",
+            );
+            let raw = full_ndjson.as_bytes();
+            let chunk_size = 13usize;
+            for piece in raw.chunks(chunk_size) {
+                let frame = format!("{:X}\r\n", piece.len());
+                socket.write_all(frame.as_bytes()).await.unwrap();
+                socket.write_all(piece).await.unwrap();
+                socket.write_all(b"\r\n").await.unwrap();
+                socket.flush().await.unwrap();
+            }
+            socket.write_all(b"0\r\n\r\n").await.unwrap();
+            socket.flush().await.unwrap();
+        });
+
+        let providers = vec![ProviderEntry {
+            id: "ollama".into(),
+            base_url: format!("http://{addr}"),
+            ..Default::default()
+        }];
+        let client = LlmClient::with_conversation_id("think-split-test");
+        let mut state = FallbackState::default();
+        let cancel = CancellationToken::new();
+        let mut sink = String::new();
+        let turn = client
+            .stream_chat_messages_single(
+                &providers,
+                &mut state,
+                "ollama::qwen3:8b",
+                "sys",
+                &[genai::chat::ChatMessage::user("go")],
+                &[],
+                &cancel,
+                &mut sink,
+                &[],
+            )
+            .await
+            .unwrap();
+        server_task.await.unwrap();
+
+        assert_eq!(sink, "visible café done");
+        assert_eq!(turn.text, "visible café done");
+        assert_eq!(
+            turn.reasoning_content.as_deref(),
+            Some("native-reason inline-reason")
+        );
+        assert!(!sink.contains("native-reason"));
+        assert!(!sink.contains("inline-reason"));
+        assert!(!sink.contains("<think>"));
+        assert!(!sink.contains("</think>"));
+        assert_eq!(turn.tool_calls.len(), 3);
+        assert_eq!(turn.tool_calls[0].call_id, "ollama_call_0");
+        assert_eq!(turn.tool_calls[0].fn_name, "read");
+        assert_eq!(turn.tool_calls[1].call_id, "ollama_call_1");
+        assert_eq!(turn.tool_calls[1].fn_name, "edit");
+        assert_eq!(turn.tool_calls[1].fn_arguments["path"], "b");
+        assert_eq!(turn.tool_calls[2].call_id, "ollama_call_2");
+        assert_eq!(turn.tool_calls[2].fn_name, "grep");
+        assert_eq!(turn.usage, Some(TokenUsage::new(10, 5)));
+
+        // Suppress unused import warning when futures::stream is used for sanity checks.
+        let _ = stream::empty::<u8>();
+    }
+
+    #[tokio::test]
+    async fn timeout_error_preserves_ollama_adapter_kind_not_openai_across_connect_and_chunk_timeouts(
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Connect timeout (server accepts TCP connection and never sends headers).
+        let connect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let connect_addr = connect_listener.local_addr().unwrap();
+        let _connect_task = tokio::spawn(async move {
+            let (_socket, _) = connect_listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let providers = vec![ProviderEntry {
+            id: "ollama".into(),
+            base_url: format!("http://{connect_addr}"),
+            connect_timeout_secs: None,
+            chunk_timeout_secs: None,
+            ..Default::default()
+        }];
+        let client = LlmClient::new();
+        let mut state = FallbackState::default();
+        let cancel = CancellationToken::new();
+        let mut sink = String::new();
+        let connect_opts = TurnRequestOptions {
+            connect_timeout: Some(Duration::from_millis(80)),
+            chunk_timeout: Some(Duration::from_secs(5)),
+            ..Default::default()
+        };
+        let connect_err = client
+            .stream_chat_messages_single_with_opts(
+                &providers,
+                &mut state,
+                "ollama::qwen3:8b",
+                "sys",
+                &[genai::chat::ChatMessage::user("hi")],
+                &[],
+                &cancel,
+                &mut sink,
+                &[],
+                &connect_opts,
+            )
+            .await
+            .unwrap_err();
+        match connect_err {
+            ChatError::Provider(genai::Error::WebStream { model_iden, .. }) => {
+                assert_eq!(model_iden.adapter_kind, genai::adapter::AdapterKind::Ollama);
+                assert_eq!(model_iden.model_name.as_str(), "qwen3:8b");
+            }
+            other => panic!("expected Ollama WebStream connect timeout, got {other:?}"),
+        }
+
+        // 2. Chunk timeout (server sends 200 OK headers then stalls mid-stream).
+        let chunk_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let chunk_addr = chunk_listener.local_addr().unwrap();
+        let _chunk_task = tokio::spawn(async move {
+            let (mut socket, _) = chunk_listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\n\r\n")
+                .await
+                .unwrap();
+            socket.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let chunk_providers = vec![ProviderEntry {
+            id: "ollama".into(),
+            base_url: format!("http://{chunk_addr}"),
+            ..Default::default()
+        }];
+        let chunk_opts = TurnRequestOptions {
+            connect_timeout: Some(Duration::from_secs(5)),
+            chunk_timeout: Some(Duration::from_millis(80)),
+            ..Default::default()
+        };
+        let chunk_err = client
+            .stream_chat_messages_single_with_opts(
+                &chunk_providers,
+                &mut state,
+                "ollama::qwen3:8b",
+                "sys",
+                &[genai::chat::ChatMessage::user("hi")],
+                &[],
+                &cancel,
+                &mut sink,
+                &[],
+                &chunk_opts,
+            )
+            .await
+            .unwrap_err();
+        match chunk_err {
+            ChatError::Provider(genai::Error::WebStream { model_iden, .. }) => {
+                assert_eq!(model_iden.adapter_kind, genai::adapter::AdapterKind::Ollama);
+                assert_eq!(model_iden.model_name.as_str(), "qwen3:8b");
+            }
+            other => panic!("expected Ollama WebStream chunk timeout, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn ollama_native_respects_max_output_tokens_and_enforces_turn_deadline() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let body = ollama_native::build_request_body(
+            "qwen2.5-coder:14b",
+            "sys",
+            &[genai::chat::ChatMessage::user("hi")],
+            &[],
+            &TurnRequestOptions {
+                max_output_tokens: Some(256),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(body["options"]["num_predict"], 256);
+
+        let default_body = ollama_native::build_request_body(
+            "qwen2.5-coder:14b",
+            "sys",
+            &[genai::chat::ChatMessage::user("hi")],
+            &[],
+            &TurnRequestOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            default_body["options"]["num_predict"],
+            ollama_native::DEFAULT_OLLAMA_NUM_PREDICT
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\n\r\n")
+                .await
+                .unwrap();
+            loop {
+                let chunk =
+                    b"{\"message\":{\"role\":\"assistant\",\"content\":\"x\"},\"done\":false}\n";
+                if socket.write_all(chunk).await.is_err() {
+                    break;
+                }
+                if socket.flush().await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        });
+
+        let providers = vec![ProviderEntry {
+            id: "ollama".into(),
+            base_url: format!("http://{addr}"),
+            ..Default::default()
+        }];
+        let opts = TurnRequestOptions {
+            connect_timeout: Some(Duration::from_secs(5)),
+            chunk_timeout: Some(Duration::from_millis(80)),
+            ..Default::default()
+        };
+        let client = LlmClient::new();
+        let mut state = FallbackState::default();
+        let cancel = CancellationToken::new();
+        let mut sink = String::new();
+        let err = client
+            .stream_chat_messages_single_with_opts(
+                &providers,
+                &mut state,
+                "ollama::qwen2.5-coder:14b",
+                "sys",
+                &[genai::chat::ChatMessage::user("hi")],
+                &[],
+                &cancel,
+                &mut sink,
+                &[],
+                &opts,
+            )
+            .await
+            .unwrap_err();
+        match err {
+            ChatError::Provider(genai::Error::WebStream { error, .. }) => {
+                assert!(
+                    error.to_string().contains("stream turn timed out"),
+                    "expected turn timeout error, got: {error}"
+                );
+            }
+            other => panic!("expected Ollama WebStream turn timeout, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn offline_flag_enforces_no_proxy_rejects_userinfo_redirects_non_loopback_and_web_schemes(
+    ) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Denied URI schemes.
+        for bad in [
+            "web://example.invalid/page",
+            "gh://org/repo",
+            "npm://pkg",
+            "arxiv://2501.00001",
+            "ftp://127.0.0.1/file",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                validate_offline_url(bad).is_err(),
+                "offline validator must deny {bad}"
+            );
+        }
+
+        // Userinfo rejected even on loopback.
+        for bad in [
+            "http://user:pass@127.0.0.1:11434",
+            "http://user@localhost:11434",
+            "http://127.0.0.1:pass@[::1]:11434",
+        ] {
+            assert!(
+                validate_offline_url(bad).is_err(),
+                "offline validator must reject userinfo in {bad}"
+            );
+        }
+
+        // Non-loopback hosts rejected.
+        for bad in [
+            "https://api.openai.com/v1",
+            "http://10.0.0.1:11434",
+            "http://localhost.evil.invalid:11434",
+            "http://127.0.0.2:11434",
+        ] {
+            assert!(
+                validate_offline_url(bad).is_err(),
+                "offline validator must reject non-loopback {bad}"
+            );
+        }
+
+        // Exact loopback hosts allowed.
+        for ok in [
+            "http://127.0.0.1:11434",
+            "http://localhost:11434/",
+            "http://[::1]:11434",
+        ] {
+            assert!(
+                validate_offline_url(ok).is_ok(),
+                "offline validator must allow {ok}"
+            );
+        }
+
+        // Redirects are never followed under offline mode (both ollama_native and genai).
+        let target_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("should-not-arrive"))
+            .mount(&target_server)
+            .await;
+
+        let redir_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/chat"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", format!("{}/api/chat", target_server.uri())),
+            )
+            .mount(&redir_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(302).insert_header(
+                "location",
+                format!("{}/v1/chat/completions", target_server.uri()),
+            ))
+            .mount(&redir_server)
+            .await;
+
+        let offline_client = LlmClient::new().with_offline_egress().unwrap();
+        let providers = vec![ProviderEntry {
+            id: "ollama".into(),
+            base_url: redir_server.uri(),
+            ..Default::default()
+        }];
+        let mut state = FallbackState::default();
+        let cancel = CancellationToken::new();
+        let mut sink = String::new();
+        let err = offline_client
+            .stream_chat_messages_single(
+                &providers,
+                &mut state,
+                "ollama::qwen3:8b",
+                "sys",
+                &[genai::chat::ChatMessage::user("hi")],
+                &[],
+                &cancel,
+                &mut sink,
+                &[],
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ChatError::Provider(_)));
+        assert!(
+            target_server.received_requests().await.unwrap().is_empty(),
+            "offline ollama_native client must not follow 302 redirect"
+        );
+
+        let v1_providers = vec![ProviderEntry {
+            id: "ollama-v1".into(),
+            base_url: format!("{}/v1", redir_server.uri()),
+            models: vec!["openai::qwen3:8b".into()],
+            ..Default::default()
+        }];
+        let err = offline_client
+            .stream_chat_messages_single(
+                &v1_providers,
+                &mut state,
+                "openai::qwen3:8b",
+                "sys",
+                &[genai::chat::ChatMessage::user("hi")],
+                &[],
+                &cancel,
+                &mut sink,
+                &[],
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ChatError::Provider(_)));
+        assert!(
+            target_server.received_requests().await.unwrap().is_empty(),
+            "offline genai client must not follow 302 redirect"
+        );
+
+        // Non-loopback provider refused before connecting.
+        let remote_providers = vec![ProviderEntry {
+            id: "remote".into(),
+            base_url: "https://api.example.invalid/v1".into(),
+            models: vec!["openai::remote-model".into()],
+            ..Default::default()
+        }];
+        let err = offline_client
+            .stream_chat_messages_single(
+                &remote_providers,
+                &mut state,
+                "openai::remote-model",
+                "sys",
+                &[genai::chat::ChatMessage::user("hi")],
+                &[],
+                &cancel,
+                &mut sink,
+                &[],
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ChatError::OfflinePolicy(_)));
+
+        // Proxy env var is ignored (.no_proxy()) on both ollama_native and genai
+        // in an isolated child process so parallel tests never see mutated proxy vars.
+        let ok_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/chat"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/x-ndjson")
+                    .set_body_string(
+                        "{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"done\":true}\n",
+                    ),
+            )
+            .mount(&ok_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(SSE_OK),
+            )
+            .mount(&ok_server)
+            .await;
+
+        let exe = std::env::current_exe().unwrap();
+        let output = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "tests::offline_no_proxy_child_probe",
+                "--nocapture",
+            ])
+            .env("POLYMORPH_OFFLINE_PROXY_PROBE_URL", ok_server.uri())
+            .env("HTTP_PROXY", "http://127.0.0.1:1")
+            .env("HTTPS_PROXY", "http://127.0.0.1:1")
+            .env("ALL_PROXY", "http://127.0.0.1:1")
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "offline no_proxy child probe failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_no_proxy_child_probe() {
+        let Ok(base_url) = std::env::var("POLYMORPH_OFFLINE_PROXY_PROBE_URL") else {
+            return;
+        };
+        let offline = LlmClient::new().with_offline_egress().unwrap();
+        let mut state = FallbackState::default();
+        let cancel = CancellationToken::new();
+
+        // Native Ollama ignores dead HTTP_PROXY.
+        let ollama_providers = vec![ProviderEntry {
+            id: "ollama".into(),
+            base_url: base_url.clone(),
+            ..Default::default()
+        }];
+        let mut sink = String::new();
+        let turn = offline
+            .stream_chat_messages_single(
+                &ollama_providers,
+                &mut state,
+                "ollama::qwen3:8b",
+                "sys",
+                &[genai::chat::ChatMessage::user("hi")],
+                &[],
+                &cancel,
+                &mut sink,
+                &[],
+            )
+            .await
+            .expect("offline ollama_native must ignore HTTP_PROXY");
+        assert_eq!(turn.text, "ok");
+
+        // genai /v1 loopback also ignores dead HTTP_PROXY.
+        let v1_providers = vec![ProviderEntry {
+            id: "ollama-v1".into(),
+            base_url: format!("{base_url}/v1"),
+            models: vec!["openai::qwen3:8b".into()],
+            ..Default::default()
+        }];
+        let mut sink2 = String::new();
+        let turn2 = offline
+            .stream_chat_messages_single(
+                &v1_providers,
+                &mut state,
+                "openai::qwen3:8b",
+                "sys",
+                &[genai::chat::ChatMessage::user("hi")],
+                &[],
+                &cancel,
+                &mut sink2,
+                &[],
+            )
+            .await
+            .expect("offline genai must ignore HTTP_PROXY");
+        assert!(turn2.text.contains("hello from mock"), "{}", turn2.text);
+    }
+
+    #[tokio::test]
+    async fn cloud_genai_forwards_json_spec_and_u64_seed() {
+        use genai::chat::ChatResponseFormat;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(SSE_OK),
+            )
+            .mount(&server)
+            .await;
+
+        let client = LlmClient::with_conversation_id("cloud-spec-test");
+        let cancel = CancellationToken::new();
+        let mut sink = String::new();
+        let opts = TurnRequestOptions {
+            response_format: Some(ChatResponseFormat::JsonSpec(verdict_v1_json_spec())),
+            temperature: Some(0.1),
+            seed: Some(42),
+            ..Default::default()
+        };
+        client
+            .stream_chat_messages_spec_with_opts(
+                mock_spec(&server, "gpt-test"),
+                "sys",
+                vec![genai::chat::ChatMessage::user("judge")],
+                Vec::new(),
+                &cancel,
+                &mut sink,
+                &[],
+                &opts,
+            )
+            .await
+            .unwrap();
+
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 1);
+        let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+        assert_eq!(body["response_format"]["type"], "json_schema");
+        assert_eq!(body["response_format"]["json_schema"]["name"], "verdict_v1");
+        assert_eq!(body["response_format"]["json_schema"]["strict"], true);
+        assert_eq!(body["seed"], 42);
+        assert_eq!(body["temperature"], 0.1);
+    }
+
+    #[tokio::test]
+    async fn ollama_native_maps_429_5xx_and_error_frames_structurally() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        for (status, want_rl, want_transient) in [
+            (429u16, true, false),
+            (502u16, false, true),
+            (503u16, false, true),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/api/chat"))
+                .respond_with(ResponseTemplate::new(status).set_body_string("boom"))
+                .mount(&server)
+                .await;
+            let providers = vec![ProviderEntry {
+                id: "ollama".into(),
+                base_url: server.uri(),
+                ..Default::default()
+            }];
+            let mut state = FallbackState::default();
+            let cancel = CancellationToken::new();
+            let mut sink = String::new();
+            let err = LlmClient::new()
+                .stream_chat_messages_single(
+                    &providers,
+                    &mut state,
+                    "ollama::qwen3:8b",
+                    "sys",
+                    &[genai::chat::ChatMessage::user("hi")],
+                    &[],
+                    &cancel,
+                    &mut sink,
+                    &[],
+                )
+                .await
+                .unwrap_err();
+            match err {
+                ChatError::Provider(e) => {
+                    assert_eq!(is_rate_limited(&e), want_rl, "status={status}");
+                    assert_eq!(
+                        is_transient_provider_error(&e),
+                        want_transient,
+                        "status={status}"
+                    );
+                }
+                other => panic!("expected Provider error for {status}, got {other:?}"),
+            }
+        }
+
+        let err_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/chat"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/x-ndjson")
+                    .set_body_string("{\"error\":\"model not found\"}\n"),
+            )
+            .mount(&err_server)
+            .await;
+        let providers = vec![ProviderEntry {
+            id: "ollama".into(),
+            base_url: err_server.uri(),
+            ..Default::default()
+        }];
+        let mut state = FallbackState::default();
+        let cancel = CancellationToken::new();
+        let mut sink = String::new();
+        let err = LlmClient::new()
+            .stream_chat_messages_single(
+                &providers,
+                &mut state,
+                "ollama::missing",
+                "sys",
+                &[genai::chat::ChatMessage::user("hi")],
+                &[],
+                &cancel,
+                &mut sink,
+                &[],
+            )
+            .await
+            .unwrap_err();
+        match err {
+            ChatError::Provider(genai::Error::WebStream {
+                model_iden, cause, ..
+            }) => {
+                assert_eq!(model_iden.adapter_kind, genai::adapter::AdapterKind::Ollama);
+                assert!(cause.contains("model not found"), "{cause}");
+            }
+            other => panic!("expected Ollama error frame, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn ollama_native_stalled_error_body_respects_cancel_and_timeout() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn spawn_stalled_error_server(
+            status_line: &'static str,
+            partial: &'static str,
+        ) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = vec![0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Length: 1024\r\nContent-Type: text/plain\r\n\r\n{partial}"
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.flush().await;
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            });
+            format!("http://{addr}")
+        }
+
+        let client = LlmClient::new();
+        let mut state = FallbackState::default();
+
+        // 1. Cancellation aborts immediately while reading a stalled non-2xx body.
+        let cancel_url = spawn_stalled_error_server("500 Internal Server Error", "err-").await;
+        let cancel_providers = vec![ProviderEntry {
+            id: "ollama".into(),
+            base_url: cancel_url,
+            ..Default::default()
+        }];
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            cancel_trigger.cancel();
+        });
+        let cancel_opts = TurnRequestOptions {
+            connect_timeout: Some(Duration::from_secs(5)),
+            chunk_timeout: Some(Duration::from_secs(5)),
+            ..Default::default()
+        };
+        let mut sink = String::new();
+        let start = Instant::now();
+        let turn = client
+            .stream_chat_messages_single_with_opts(
+                &cancel_providers,
+                &mut state,
+                "ollama::qwen3:8b",
+                "sys",
+                &[genai::chat::ChatMessage::user("hi")],
+                &[],
+                &cancel,
+                &mut sink,
+                &[],
+                &cancel_opts,
+            )
+            .await
+            .expect("cancel during stalled error body must return aborted turn");
+        assert!(turn.aborted, "expected aborted=true on cancel");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "cancel during stalled error body took too long: {:?}",
+            start.elapsed()
+        );
+
+        // 2. Timeout stops reading and preserves AdapterKind::Ollama, HTTP status, and prefix.
+        let timeout_url = spawn_stalled_error_server("429 Too Many Requests", "rate-").await;
+        let timeout_providers = vec![ProviderEntry {
+            id: "ollama".into(),
+            base_url: timeout_url,
+            ..Default::default()
+        }];
+        let timeout_cancel = CancellationToken::new();
+        let timeout_opts = TurnRequestOptions {
+            connect_timeout: Some(Duration::from_secs(5)),
+            chunk_timeout: Some(Duration::from_millis(80)),
+            ..Default::default()
+        };
+        let mut sink2 = String::new();
+        let start = Instant::now();
+        let err = client
+            .stream_chat_messages_single_with_opts(
+                &timeout_providers,
+                &mut state,
+                "ollama::qwen3:8b",
+                "sys",
+                &[genai::chat::ChatMessage::user("hi")],
+                &[],
+                &timeout_cancel,
+                &mut sink2,
+                &[],
+                &timeout_opts,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "timeout during stalled error body took too long: {:?}",
+            start.elapsed()
+        );
+        match err {
+            ChatError::Provider(genai::Error::WebModelCall {
+                model_iden,
+                webc_error: genai::webc::Error::ResponseFailedStatus { status, body, .. },
+            }) => {
+                assert_eq!(model_iden.adapter_kind, genai::adapter::AdapterKind::Ollama);
+                assert_eq!(model_iden.model_name.as_str(), "qwen3:8b");
+                assert_eq!(status, reqwest::StatusCode::TOO_MANY_REQUESTS);
+                assert_eq!(body, "rate-");
+            }
+            other => panic!("expected Ollama ResponseFailedStatus with prefix, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn cloud_connect_cancellation_returns_aborted_immediately() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = std::sync::Arc::new(tokio::sync::Notify::new());
+        let accepted_tx = accepted.clone();
+        let _server = tokio::spawn(async move {
+            let Ok((_socket, _)) = listener.accept().await else {
+                return;
+            };
+            accepted_tx.notify_one();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+
+        let target_spec = genai::ModelSpec::from_target(genai::ServiceTarget {
+            endpoint: genai::resolver::Endpoint::from_owned(format!("http://{addr}/")),
+            auth: genai::resolver::AuthData::from_single("test-key"),
+            model: genai::ModelIden::new(genai::adapter::AdapterKind::OpenAI, "gpt-test"),
+        });
+
+        let client = LlmClient::new();
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            accepted.notified().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            cancel_trigger.cancel();
+        });
+        let opts = TurnRequestOptions {
+            connect_timeout: Some(Duration::from_secs(10)),
+            chunk_timeout: Some(Duration::from_secs(10)),
+            ..Default::default()
+        };
+        let mut sink = String::new();
+        let start = Instant::now();
+        let turn = client
+            .stream_chat_messages_spec_with_opts(
+                target_spec,
+                "sys",
+                vec![genai::chat::ChatMessage::user("hi")],
+                Vec::new(),
+                &cancel,
+                &mut sink,
+                &[],
+                &opts,
+            )
+            .await
+            .expect("cancel during cloud connect must return aborted turn");
+        assert!(
+            turn.aborted,
+            "expected aborted=true on cloud connect cancel"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "cloud connect cancel waited too long: {:?}",
+            start.elapsed()
+        );
     }
 }

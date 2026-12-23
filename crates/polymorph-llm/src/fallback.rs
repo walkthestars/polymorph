@@ -100,7 +100,7 @@ impl FallbackState {
     }
 
     /// Pool for `provider_id`, inserting `pool` on first use. Returns the
-    /// live pool (mutations — cursor advances — persist in the state).
+    /// live pool so cursor advances persist in state.
     pub fn pool_for(&mut self, provider_id: &str, pool: CredentialPool) -> &mut CredentialPool {
         self.pools.entry(provider_id.to_string()).or_insert(pool)
     }

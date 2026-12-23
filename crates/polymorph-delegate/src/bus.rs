@@ -59,6 +59,8 @@ pub struct TurnOutput {
     pub done: bool,
     /// Typed payload (meaningful when `done`; validated by the caller).
     pub data: Option<serde_json::Value>,
+    /// Token usage reported for this turn, when available.
+    pub usage: Option<polymorph_core::TokenUsage>,
 }
 
 impl TurnOutput {
@@ -132,6 +134,8 @@ pub struct ChildOutcome {
     /// survived instead of auto-removing). `None` everywhere else — callers must not infer
     /// mergeability from anything else.
     pub kept: Option<crate::worktree::KeptWorktree>,
+    /// Accumulated token usage across all turns of this child, when any turn reported usage.
+    pub usage: Option<polymorph_core::TokenUsage>,
 }
 
 /// Live child: steer, stop, await.
@@ -174,6 +178,7 @@ impl ChildHandle {
                 tool_calls: 0,
                 wall_secs: 0.0,
                 kept: None,
+                usage: None,
             },
         }
     }
@@ -275,6 +280,7 @@ impl TurnRunner for EchoRunner {
             tool_calls: 0,
             done,
             data: done.then(|| serde_json::json!({ "echo": ctx.brief })),
+            usage: None,
         })
     }
 }
@@ -390,6 +396,7 @@ async fn drive(
         tool_calls,
         wall_secs: t0.elapsed().as_secs_f64(),
         kept: None,
+        usage: None,
     };
 
     // Workdir setup (async, inside the task — spawn never blocks on git).
@@ -471,13 +478,17 @@ async fn drive_in(
     t0: Instant,
 ) -> (ChildOutcome, Option<worktree::Worktree>) {
     let id_f = id.clone();
-    let finish = move |result: TypedResult, turns_used: u32, tool_calls: u64| ChildOutcome {
+    let finish = move |result: TypedResult,
+                       turns_used: u32,
+                       tool_calls: u64,
+                       usage: Option<polymorph_core::TokenUsage>| ChildOutcome {
         id: id_f.clone(),
         result,
         turns_used,
         tool_calls,
         wall_secs: t0.elapsed().as_secs_f64(),
         kept: None,
+        usage,
     };
     // Best-effort teardown at every exit: the outcome is already built, so a
     // failed remove warns (litter for prune_orphans) instead of failing.
@@ -502,6 +513,7 @@ async fn drive_in(
     let role_name = format!("{:?}", spec.role).to_lowercase();
     let mut turns_used: u32 = 0;
     let mut tool_calls: u64 = 0;
+    let mut usage: Option<polymorph_core::TokenUsage> = None;
     let mut stall: u32 = 0;
     let mut pending_steer: VecDeque<String> = VecDeque::new();
 
@@ -510,6 +522,7 @@ async fn drive_in(
             TypedResult::stopped(StopReason::BudgetExhausted, "zero-turn budget"),
             0,
             0,
+            usage,
         );
         let guard = teardown(worktree_guard).await;
         return (outcome, guard);
@@ -521,6 +534,7 @@ async fn drive_in(
                 TypedResult::stopped(StopReason::Cancelled, "cancelled by operator"),
                 turns_used,
                 tool_calls,
+                usage,
             );
             let guard = teardown(worktree_guard).await;
             return (outcome, guard);
@@ -549,6 +563,7 @@ async fn drive_in(
                     TypedResult::failed(format!("{e:#}")),
                     turns_used,
                     tool_calls,
+                    usage,
                 );
                 let guard = teardown(worktree_guard).await;
                 return (outcome, guard);
@@ -556,6 +571,12 @@ async fn drive_in(
         };
         turns_used += 1;
         tool_calls += u64::from(out.tool_calls);
+        if let Some(turn_usage) = out.usage {
+            usage = Some(match usage {
+                Some(acc) => acc.saturating_add(turn_usage),
+                None => turn_usage,
+            });
+        }
         if let Some(t) = &transcript {
             if let Err(e) = t.record(&id, turns_used, &role_name, &out.text).await {
                 tracing::warn!(
@@ -578,6 +599,7 @@ async fn drive_in(
                 },
                 turns_used,
                 tool_calls,
+                usage,
             );
             let guard = teardown(worktree_guard).await;
             return (outcome, guard);
@@ -598,6 +620,7 @@ async fn drive_in(
                 ),
                 turns_used,
                 tool_calls,
+                usage,
             );
             let guard = teardown(worktree_guard).await;
             return (outcome, guard);
@@ -610,6 +633,7 @@ async fn drive_in(
                 ),
                 turns_used,
                 tool_calls,
+                usage,
             );
             let guard = teardown(worktree_guard).await;
             return (outcome, guard);
@@ -622,6 +646,7 @@ async fn drive_in(
                 ),
                 turns_used,
                 tool_calls,
+                usage,
             );
             let guard = teardown(worktree_guard).await;
             return (outcome, guard);
@@ -655,6 +680,7 @@ mod tests {
                 tool_calls: 0,
                 done: false,
                 data: None,
+                usage: None,
             })
         }
     }
@@ -678,6 +704,7 @@ mod tests {
                 tool_calls: 0,
                 done: false,
                 data: None,
+                usage: None,
             })
         }
     }
@@ -693,6 +720,7 @@ mod tests {
                 tool_calls: self.0,
                 done: false,
                 data: None,
+                usage: None,
             })
         }
     }
@@ -893,6 +921,7 @@ mod tests {
                         tool_calls: 0,
                         done: true,
                         data: Some(serde_json::json!({"n": 1})),
+                        usage: None,
                     }),
                     "two" => anyhow::bail!("second child blew up"),
                     _ => {
@@ -903,6 +932,7 @@ mod tests {
                                 tool_calls: 0,
                                 done: true,
                                 data: Some(serde_json::json!({"n": 3})),
+                                usage: None,
                             })
                         } else {
                             Ok(TurnOutput {
@@ -911,6 +941,7 @@ mod tests {
                                 tool_calls: 0,
                                 done: false,
                                 data: None,
+                                usage: None,
                             })
                         }
                     }
@@ -1045,6 +1076,7 @@ mod tests {
                 tool_calls: 0,
                 done: true,
                 data: None,
+                usage: None,
             })
         }
     }
@@ -1170,5 +1202,72 @@ mod tests {
             .expect("keep must hand back the tree even on failure");
         assert!(!kept.committed());
         kept.discard().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn usage_accumulates_across_turns() {
+        use polymorph_core::TokenUsage;
+
+        struct UsageRunner;
+        #[async_trait]
+        impl TurnRunner for UsageRunner {
+            async fn run_turn(&self, ctx: TurnContext) -> anyhow::Result<TurnOutput> {
+                match ctx.turn {
+                    1 => Ok(TurnOutput {
+                        text: "t1".into(),
+                        summary: String::new(),
+                        tool_calls: 1,
+                        done: false,
+                        data: None,
+                        usage: Some(TokenUsage {
+                            prompt: 100,
+                            completion: 20,
+                            cache_read: Some(10),
+                            cache_write: None,
+                            reasoning: Some(5),
+                        }),
+                    }),
+                    2 => Ok(TurnOutput {
+                        text: "t2".into(),
+                        summary: String::new(),
+                        tool_calls: 0,
+                        done: false,
+                        data: None,
+                        usage: None,
+                    }),
+                    _ => Ok(TurnOutput {
+                        text: "t3".into(),
+                        summary: "done".into(),
+                        tool_calls: 0,
+                        done: true,
+                        data: None,
+                        usage: Some(TokenUsage {
+                            prompt: 50,
+                            completion: 15,
+                            cache_read: Some(4),
+                            cache_write: Some(2),
+                            reasoning: None,
+                        }),
+                    }),
+                }
+            }
+        }
+
+        let bus = Bus::flat();
+        let out = bus
+            .spawn(test_spec("meter"), Arc::new(UsageRunner), None)
+            .await
+            .unwrap()
+            .join()
+            .await;
+        assert!(out.result.is_completed());
+        assert_eq!(out.turns_used, 3);
+        let u = out.usage.expect("usage must accumulate across turns");
+        assert_eq!(u.prompt, 150);
+        assert_eq!(u.completion, 35);
+        assert_eq!(u.total(), 185);
+        assert_eq!(u.cache_read, Some(14));
+        assert_eq!(u.cache_write, Some(2));
+        assert_eq!(u.reasoning, Some(5));
     }
 }

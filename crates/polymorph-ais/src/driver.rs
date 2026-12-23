@@ -8,26 +8,58 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use crate::cert::{self, Certificate, SourcePin};
-use crate::classify::{self, Assessment, BmcResult, Outcome};
-use crate::ir::{parse_expr, Expr, Program};
-use crate::propose::{
-    self, Feedback, HeuristicProposer, Proposal, ProposalContext, Proposer, ProposerError,
+use crate::backend::{
+    BackendRegistry, BackendUnit, Precheck, PreparedUnit, ProofBackend, SmtLib2Backend,
 };
-use crate::solver::{BatchItem, Checker, Sat};
+use crate::cert::{Certificate, CertificateDoc};
+use crate::classify::{self, Assessment};
+use crate::ir::{parse_expr, Expr, Program};
+use crate::propose::{self, Feedback, Proposal, ProposalContext, Proposer, ProposerError};
+use crate::solver::Checker;
 use crate::types::{
     Annotation, CertificateRef, Cost, Counterexample, Failure, FailureClass, ObligationStatus,
     Provenance, Request, Response, Round, Verdict,
 };
 use crate::vc::{self, Goal, VcSet};
 
-/// Everything the driver needs that is not in the request.
+/// Backend-agnostic configuration for [`run_with_backend`].
+#[derive(Clone)]
+pub struct BackendDriverConfig {
+    /// The untrusted proposer/refiner. `None` = deterministic pool only.
+    pub proposer: Option<Arc<dyn Proposer>>,
+    /// Bounded model-check depth used to separate "too weak" from "false".
+    pub bmc_depth: usize,
+    /// Run Houdini pruning over every proposal when the backend supports it.
+    pub houdini: bool,
+    /// Seed round 0 with the backend's deterministic candidate pool.
+    pub use_pool: bool,
+    /// The recheck command recorded in the certificate.
+    pub recheck_command: String,
+}
+
+impl BackendDriverConfig {
+    /// A config that uses only the deterministic pool.
+    pub fn deterministic() -> Self {
+        Self {
+            proposer: None,
+            bmc_depth: 6,
+            houdini: true,
+            use_pool: true,
+            recheck_command: "polymorph proof recheck --cert <certificate.json> --source <file>..."
+                .into(),
+        }
+    }
+}
+
+/// Everything the driver needs that is not in the request (legacy wrapper).
 #[derive(Clone)]
 pub struct DriverConfig {
     /// The resolved, pinned checker.
     pub checker: Checker,
+    /// Optional explicit backend override; defaults to [`SmtLib2Backend`].
+    pub backend: Option<Arc<dyn ProofBackend>>,
     /// The untrusted proposer/refiner. `None` = deterministic pool only.
     pub proposer: Option<Arc<dyn Proposer>>,
     /// Bounded model-check depth used to separate "too weak" from "false".
@@ -45,6 +77,7 @@ impl DriverConfig {
     pub fn deterministic(checker: Checker) -> Self {
         Self {
             checker,
+            backend: None,
             proposer: None,
             bmc_depth: 6,
             houdini: true,
@@ -61,25 +94,44 @@ impl DriverConfig {
 pub struct DriverOutcome {
     /// The response returned to the caller.
     pub response: Response,
-    /// The certificate object, when the verdict is `proved`.
+    /// The v1 certificate object, when the verdict is `proved` and the backend emitted v1.
     pub certificate: Option<Certificate>,
+    /// The versioned certificate document (v1 or v2), when the verdict is `proved`.
+    pub certificate_doc: Option<CertificateDoc>,
 }
 
-/// Run one request to a verdict.
+/// Run one request to a verdict using `cfg.backend` (or [`SmtLib2Backend`] by default).
 pub async fn run(request: Request, cfg: DriverConfig) -> DriverOutcome {
-    let mut d = Driver::new(request, cfg);
+    let backend: Arc<dyn ProofBackend> = cfg
+        .backend
+        .clone()
+        .unwrap_or_else(|| Arc::new(SmtLib2Backend::new(cfg.checker.clone())));
+    let bcfg = BackendDriverConfig {
+        proposer: cfg.proposer,
+        bmc_depth: cfg.bmc_depth,
+        houdini: cfg.houdini,
+        use_pool: cfg.use_pool,
+        recheck_command: cfg.recheck_command,
+    };
+    run_with_backend(request, backend, bcfg).await
+}
+
+/// Run one request to a verdict against any [`ProofBackend`].
+pub async fn run_with_backend(
+    request: Request,
+    backend: Arc<dyn ProofBackend>,
+    cfg: BackendDriverConfig,
+) -> DriverOutcome {
+    let mut d = Driver::new(request, backend, cfg);
     d.drive().await
 }
 
 struct Driver {
     req: Request,
-    cfg: DriverConfig,
-    program: Program,
-    source_text: String,
+    backend: Arc<dyn ProofBackend>,
+    cfg: BackendDriverConfig,
+    prepared: Option<PreparedUnit>,
     source_digest: String,
-    source_pins: Vec<SourcePin>,
-    entry: String,
-    goal: Goal,
     rounds: Vec<Round>,
     cexs: Vec<Counterexample>,
     tokens: u64,
@@ -89,22 +141,19 @@ struct Driver {
     started: Instant,
     proposer_label: String,
     refiner_label: String,
-    bmc: Option<BmcResult>,
+    bmc: Option<classify::BmcResult>,
     annotations: Vec<Annotation>,
     last: Option<Assessment>,
 }
 
 impl Driver {
-    fn new(req: Request, cfg: DriverConfig) -> Self {
+    fn new(req: Request, backend: Arc<dyn ProofBackend>, cfg: BackendDriverConfig) -> Self {
         Self {
             req,
+            backend,
             cfg,
-            program: Program::default(),
-            source_text: String::new(),
+            prepared: None,
             source_digest: String::new(),
-            source_pins: Vec::new(),
-            entry: String::new(),
-            goal: Goal::default(),
             rounds: Vec::new(),
             cexs: Vec::new(),
             tokens: 0,
@@ -128,62 +177,50 @@ impl Driver {
                 format!("request rejected: {e}"),
             );
         }
-        // 2. Source and admission.
-        if let Err(e) = self.load_source() {
-            return self.fail(Verdict::Unsupported, FailureClass::UnsupportedFeature, e);
-        }
-        let language = self.req.source.language.to_ascii_lowercase();
-        if language != "ais-core" && language != "ais" {
+
+        // 2. Load multi-file source unit.
+        let unit = match BackendUnit::from_request(&self.req) {
+            Ok(u) => u,
+            Err(e) => {
+                return self.fail(Verdict::Unsupported, FailureClass::UnsupportedFeature, e);
+            }
+        };
+        let caps = self.backend.capabilities();
+        let req_lang = self.req.source.language.to_ascii_lowercase();
+        if !caps
+            .languages
+            .iter()
+            .any(|l| l.eq_ignore_ascii_case(&req_lang))
+            && BackendRegistry::resolve(&req_lang, caps.name).is_err()
+        {
             return self.fail(
                 Verdict::Unsupported,
                 FailureClass::UnsupportedFeature,
                 format!(
-                    "language {:?} is outside the fragment; this backend admits `ais-core` only \
+                    "language {:?} is outside the fragment; this backend admits {} only \
                      (concurrency, heaps, floats, pointers and other languages are declared \
                      unsupported rather than approximated)",
-                    self.req.source.language
+                    self.req.source.language,
+                    caps.languages.join(", ")
                 ),
             );
         }
-        match Program::parse(&self.source_text) {
-            Ok(p) => self.program = p,
+
+        // 3. Admit unit + property via backend.
+        let base_prepared = match self.backend.admit(&unit, &self.req.property) {
+            Ok(p) => p,
             Err(e) => {
-                return self.fail(
-                    Verdict::Unsupported,
-                    FailureClass::UnsupportedFeature,
-                    format!("the unit did not parse: {e}"),
-                )
+                return self.fail(Verdict::Unsupported, e.class(), e.to_string());
             }
-        }
-        self.entry = match &self.req.source.entry {
-            Some(f) => f.clone(),
-            None => match self.program.functions.last() {
-                Some(f) => f.name.clone(),
-                None => {
-                    return self.fail(
-                        Verdict::Unsupported,
-                        FailureClass::UnsupportedFeature,
-                        "the unit defines no function".into(),
-                    )
-                }
-            },
         };
-        if !self.program.functions.iter().any(|f| f.name == self.entry) {
-            return self.fail(
-                Verdict::Unsupported,
-                FailureClass::UnsupportedFeature,
-                format!("entry function {:?} is not defined", self.entry),
-            );
-        }
-        // 3. Property normalization.
-        match self.build_goal() {
-            Ok(()) => {}
-            Err(e) => {
-                return self.fail(Verdict::Unsupported, FailureClass::ExpressivenessCeiling, e)
-            }
-        }
+        self.source_digest = self.backend.provenance_source_digest(&base_prepared);
+        self.prepared = Some(base_prepared.clone());
+
+        let timeout = Duration::from_secs(self.req.budget.solver_timeout_s.max(1));
+        let seed = self.req.determinism.seed;
+
         // 4. Precondition satisfiability: a vacuous spec proves nothing.
-        match self.precheck() {
+        match self.backend.precheck(&base_prepared, timeout, seed) {
             Precheck::Consistent => {}
             Precheck::Inconsistent(msg) => {
                 return self.fail(Verdict::SpecInconsistent, FailureClass::SpecBug, msg)
@@ -192,9 +229,6 @@ impl Driver {
                 return self.fail(Verdict::Timeout, FailureClass::SolverIncompleteness, msg)
             }
             Precheck::Ceiling(msg) => {
-                // `old(...)`, calls and lemma blocks parse and are refused
-                // here as an expressiveness ceiling — reachable at precheck,
-                // never misreported as an unsupported feature.
                 return self.fail(
                     Verdict::Unsupported,
                     FailureClass::ExpressivenessCeiling,
@@ -218,14 +252,17 @@ impl Driver {
                 return self.finish(a);
             }
             let ctx = ProposalContext {
-                source: self.source_text.clone(),
-                loops: propose::loop_briefs(&self.program),
+                source: base_prepared.source_text.clone(),
+                loops: self.backend.describe_targets(&base_prepared),
                 property: self.req.property.clone(),
                 round,
                 previous: previous.clone(),
             };
             // ---- proposal
-            let proposal = match self.next_proposal(&ctx, round, feedback.as_ref()).await {
+            let proposal = match self
+                .next_proposal(&base_prepared, &ctx, round, feedback.as_ref())
+                .await
+            {
                 Ok(p) => p,
                 Err(ProposerError::Declined(why)) => {
                     let a = self
@@ -234,8 +271,6 @@ impl Driver {
                     return self.finish(a);
                 }
                 Err(e) => {
-                    // A proposer fault is retried, never converted into a verdict
-                    // about the code.
                     let a = Assessment {
                         class: FailureClass::ProposerMalformed,
                         verdict: Verdict::BudgetExhausted,
@@ -273,211 +308,110 @@ impl Driver {
             self.tokens_estimated |= proposal.tokens_estimated;
             previous = proposal.annotations.clone();
 
-            // ---- elaboration + Houdini pruning
-            let mut program = self.program.clone();
-            // The unit's own annotations are the caller's claims: they are always
-            // applied, and Houdini never prunes them (a false one is reported as
-            // an unsound invariant instead of being quietly deleted).
-            let baseline = baseline_annotations(&self.program);
+            // ---- elaboration + optional Houdini pruning
+            let baseline = self.backend.baseline_annotations(&base_prepared);
             let fixed = fixed_counts(&baseline);
             let mut applied = baseline;
             applied.extend(proposal.annotations.clone());
             let mut prune_ms = 0u64;
+            let mut round_unit = base_prepared.clone();
             if self.cfg.houdini {
-                let (kept, kept_anns, ms) = self.houdini(&program, &applied, &fixed);
-                prune_ms = ms;
-                self.solver_ms = self.solver_ms.saturating_add(ms);
-                applied = kept_anns;
-                program = kept;
-            }
-            if let Err(e) = apply_annotations(&mut program, &applied) {
-                let a = Assessment {
-                    class: FailureClass::ProposerMalformed,
-                    verdict: Verdict::BudgetExhausted,
-                    failed: Vec::new(),
-                    message: format!("annotation did not elaborate: {e}"),
-                };
-                self.last = Some(a.clone());
-                self.rounds.push(Round {
-                    round,
-                    proposer: self.proposer_label.clone(),
-                    candidates: u32::try_from(applied.len()).unwrap_or(u32::MAX),
-                    obligations_checked: 0,
-                    obligations_discharged: 0,
-                    failed: Vec::new(),
-                    class: Some(FailureClass::ProposerMalformed),
-                    solver_ms: prune_ms,
-                    tokens: proposal.tokens,
-                    tokens_estimated: proposal.tokens_estimated,
-                    annotations: applied.clone(),
-                });
-                feedback = Some(Feedback {
-                    class: FailureClass::ProposerMalformed,
-                    message: a.message.clone(),
-                    failed: Vec::new(),
-                    counterexamples: Vec::new(),
-                    notes: Vec::new(),
-                });
-                if round + 1 >= max_rounds || self.cfg.proposer.is_none() {
-                    return self.finish(a);
+                if let Some(h) =
+                    self.backend
+                        .houdini_prune(&round_unit, &applied, &fixed, timeout, seed)
+                {
+                    prune_ms = h.solver_ms;
+                    self.solver_ms = self.solver_ms.saturating_add(prune_ms);
+                    applied = h.annotations;
+                    round_unit = h.unit;
                 }
-                continue;
             }
-            self.annotations = applied.clone();
-
-            // ---- check (every function in the unit is elaborated, not
-            // only the entry; the per-function sets are merged below so a
-            // single failing function fails the whole unit)
-            let per_function = match vc::elaborate_all(
-                &program,
-                &self.entry,
-                &self.goal,
-                self.req.budget.solver_timeout_s,
-                self.req.determinism.seed,
-            ) {
-                Ok(v) => v,
+            let round_unit = match self.backend.apply_annotations(&base_prepared, &applied) {
+                Ok(u) => {
+                    let _ = round_unit;
+                    u
+                }
                 Err(e) => {
-                    // An unbound name or a bad loop target is the *proposal's*
-                    // fault (retryable); a missing entry or an out-of-fragment
-                    // construct is the caller's (not retryable).
-                    let (class, verdict) = match e {
-                        vc::ElabError::Unbound(_, _) | vc::ElabError::NoSuchLoop(_, _) => {
-                            (FailureClass::ProposerMalformed, Verdict::BudgetExhausted)
-                        }
-                        // A construct the fragment parses but cannot express
-                        // (`old(...)`, a call, a `lemma` block) is an
-                        // expressiveness ceiling — understood and named — not
-                        // an unsupported feature; only a human can lift it.
-                        vc::ElabError::Ceiling(_) => {
-                            (FailureClass::ExpressivenessCeiling, Verdict::Unsupported)
-                        }
-                        _ => (FailureClass::UnsupportedFeature, Verdict::Unsupported),
-                    };
                     let a = Assessment {
-                        class,
-                        verdict,
+                        class: FailureClass::ProposerMalformed,
+                        verdict: Verdict::BudgetExhausted,
                         failed: Vec::new(),
-                        message: e.to_string(),
+                        message: format!("annotation did not elaborate: {e}"),
                     };
-                    return self.finish(a);
+                    self.last = Some(a.clone());
+                    self.rounds.push(Round {
+                        round,
+                        proposer: self.proposer_label.clone(),
+                        candidates: u32::try_from(applied.len()).unwrap_or(u32::MAX),
+                        obligations_checked: 0,
+                        obligations_discharged: 0,
+                        failed: Vec::new(),
+                        class: Some(FailureClass::ProposerMalformed),
+                        solver_ms: prune_ms,
+                        tokens: proposal.tokens,
+                        tokens_estimated: proposal.tokens_estimated,
+                        annotations: applied.clone(),
+                    });
+                    feedback = Some(Feedback {
+                        class: FailureClass::ProposerMalformed,
+                        message: a.message.clone(),
+                        failed: Vec::new(),
+                        counterexamples: Vec::new(),
+                        notes: Vec::new(),
+                    });
+                    if round + 1 >= max_rounds || self.cfg.proposer.is_none() {
+                        return self.finish(a);
+                    }
+                    continue;
                 }
             };
-            let vc = merge_vcs(&per_function);
-            // A unit that elaborates to zero obligations must not be proved.
-            // An empty obligation set "discharges" vacuously and a certificate
-            // over nothing re-checks as valid, so the unit is refused here on the
-            // normal proof path — for every property kind, before the round is
-            // checked.
-            if vc.obligations.is_empty() {
-                return self.fail(
-                    Verdict::Unsupported,
-                    FailureClass::UnsupportedFeature,
-                    "the unit elaborates to an empty obligation set: there is nothing to \
-                     prove, so the unit is refused rather than proved"
-                        .into(),
-                );
+            self.annotations = applied.clone();
+
+            // ---- check
+            let result = self.backend.check(&round_unit, timeout, seed);
+            let mut assessment = result.assessment.clone();
+            if result.obligations.is_empty() && assessment.verdict != Verdict::Proved {
+                return self.finish(assessment);
             }
-            let report = self.check_round(&vc);
-            let mut assessment = classify::assess(&vc.obligations, &report.outcomes);
-            // An inconsistent invariant set would discharge everything: it is an
-            // unsound invariant, never a proof. An *undecided* or *errored*
-            // consistency probe is not a consistency pass either — only `sat`
-            // is — so it blocks `proved` too, reported as solver incompleteness
-            // or a checker fault. A contradiction is the strongest finding and
-            // takes precedence over both.
-            if !report.contradictory.is_empty() {
-                assessment = Assessment {
-                    class: FailureClass::UnsoundInvariant,
-                    verdict: Verdict::BudgetExhausted,
-                    failed: report.contradictory.clone(),
-                    message: format!(
-                        "the proposed invariant set is contradictory ({}); assuming it would \
-                         discharge every obligation for free, so it is rejected",
-                        report.contradictory.join(", ")
-                    ),
-                };
-            } else if !report.undecided_consistency.is_empty() {
-                assessment = Assessment {
-                    class: FailureClass::SolverIncompleteness,
-                    verdict: Verdict::Timeout,
-                    failed: report.undecided_consistency.clone(),
-                    message: format!(
-                        "the solver could not decide whether the invariant set of {} is \
-                         satisfiable; an undecided consistency probe is not a consistency pass, \
-                         so the round is not proved",
-                        report.undecided_consistency.join(", ")
-                    ),
-                };
-            } else if !report.errored_consistency.is_empty() {
-                assessment = Assessment {
-                    class: FailureClass::UnsupportedFeature,
-                    verdict: Verdict::Unsupported,
-                    failed: report.errored_consistency.clone(),
-                    message: format!(
-                        "the consistency probe for {} errored, so the invariant set was not \
-                         shown consistent and the round is not proved",
-                        report.errored_consistency.join(", ")
-                    ),
-                };
-            }
-            self.cexs.extend(report.counterexamples.clone());
-            self.solver_ms = self.solver_ms.saturating_add(report.solver_ms);
-            let discharged = vc
+            self.cexs.extend(result.counterexamples.clone());
+            self.solver_ms = self.solver_ms.saturating_add(result.solver_ms);
+            let discharged = result
                 .obligations
                 .iter()
-                .filter(|o| report.outcomes.get(&o.id) == Some(&Outcome::Discharged))
+                .filter(|o| result.outcomes.get(&o.id) == Some(&ObligationStatus::Discharged))
                 .count();
             self.rounds.push(Round {
                 round,
                 proposer: proposal.label.clone(),
                 candidates: u32::try_from(applied.len()).unwrap_or(u32::MAX),
-                obligations_checked: u32::try_from(vc.obligations.len()).unwrap_or(u32::MAX),
+                obligations_checked: u32::try_from(result.obligations.len()).unwrap_or(u32::MAX),
                 obligations_discharged: u32::try_from(discharged).unwrap_or(u32::MAX),
                 failed: assessment.failed.clone(),
-                // A proved round carries no failure class: the class field is
-                // for "why it stopped short", and nothing stopped short.
                 class: if assessment.verdict == Verdict::Proved {
                     None
                 } else {
                     Some(assessment.class)
                 },
-                solver_ms: report.solver_ms.saturating_add(prune_ms),
+                solver_ms: result.solver_ms.saturating_add(prune_ms),
                 tokens: proposal.tokens,
                 tokens_estimated: proposal.tokens_estimated,
                 annotations: applied.clone(),
             });
 
-            // Termination is only proved if the named loop carries a variant:
-            // the postcondition obligations alone do not speak about termination.
-            if self.req.property.kind == crate::types::PropertyKind::Termination
-                && assessment.verdict == Verdict::Proved
-            {
-                let target = self
-                    .goal
-                    .termination_target
-                    .clone()
-                    .unwrap_or_else(|| "loop1".into());
-                let has_variant = vc
-                    .obligations
-                    .iter()
-                    .any(|o| o.kind == "variant" && o.id.starts_with(&format!("{target}.")));
-                if !has_variant {
-                    assessment = Assessment {
-                        class: FailureClass::InsufficientInvariant,
-                        verdict: Verdict::BudgetExhausted,
-                        failed: Vec::new(),
-                        message: format!(
-                            "{target}: termination was requested but no `variant` annotation \
-                             exists or was proposed, so termination is not proved"
-                        ),
-                    };
-                }
-            }
+            assessment = self
+                .backend
+                .check_post_proved(&round_unit, &result, assessment);
 
             if assessment.verdict == Verdict::Proved {
-                let certificate = self.build_certificate(&vc, &report);
+                let cert_result = self.backend.build_certificate(
+                    &round_unit,
+                    &result,
+                    seed,
+                    self.req.budget.solver_timeout_s,
+                    &self.cfg.recheck_command,
+                );
                 self.last = Some(assessment.clone());
-                return self.finish_proved(assessment, certificate);
+                return self.finish_proved(assessment, cert_result);
             }
 
             // ---- a real counterexample beats "too weak": bounded model check
@@ -485,7 +419,19 @@ impl Driver {
                 assessment.class,
                 FailureClass::InsufficientInvariant | FailureClass::SpecBug
             ) {
-                let bmc = self.bmc_result();
+                let bmc = match &self.bmc {
+                    Some(b) => b.clone(),
+                    None => {
+                        let b = self.backend.bmc_check(
+                            &base_prepared,
+                            self.cfg.bmc_depth.max(1),
+                            timeout,
+                            seed,
+                        );
+                        self.bmc = Some(b.clone());
+                        b
+                    }
+                };
                 if let Some(ce) = &bmc.violation {
                     self.cexs.push(ce.clone());
                 }
@@ -498,8 +444,8 @@ impl Driver {
                 class: assessment.class,
                 message: assessment.message.clone(),
                 failed: assessment.failed.clone(),
-                counterexamples: report.counterexamples.clone(),
-                notes: vc.notes.clone(),
+                counterexamples: result.counterexamples.clone(),
+                notes: self.backend.feedback_notes(&result),
             });
             if round + 1 >= max_rounds {
                 break;
@@ -520,6 +466,7 @@ impl Driver {
 
     async fn next_proposal(
         &mut self,
+        unit: &PreparedUnit,
         ctx: &ProposalContext,
         round: u32,
         feedback: Option<&Feedback>,
@@ -538,9 +485,6 @@ impl Driver {
                 self.refiner_label = label;
                 out
             }
-            // Deterministic pool: round 0, or a proposer asked to refine without
-            // feedback (which cannot happen in the loop, but must not panic).
-            // Declining afterwards is honest — the pool has already been pruned.
             (_, 0, _) | (None, _, _) | (Some(_), _, None) => {
                 if !self.cfg.use_pool {
                     self.proposer_label = "none".into();
@@ -552,368 +496,11 @@ impl Driver {
                     });
                 }
                 self.proposer_label = "heuristic".into();
-                let program = Program::parse(&ctx.source)
-                    .map_err(|e| ProposerError::Malformed(e.to_string()))?;
-                let function = program
-                    .functions
-                    .iter()
-                    .find(|f| f.name == self.entry)
-                    .ok_or_else(|| ProposerError::Declined("entry function is gone".into()))?;
-                Ok(HeuristicProposer.initial(&program, function))
+                self.backend.default_proposal(unit).ok_or_else(|| {
+                    ProposerError::Declined("no deterministic pool available".into())
+                })
             }
         }
-    }
-
-    /// Houdini: drop every candidate whose `init` or `preserve` obligation is
-    /// refuted, repeat until stable. Sound by construction — dropping a
-    /// conjunct only weakens the assumed invariant.
-    fn houdini(
-        &mut self,
-        program: &Program,
-        annotations: &[Annotation],
-        fixed: &BTreeMap<String, usize>,
-    ) -> (Program, Vec<Annotation>, u64) {
-        let mut current: Vec<Annotation> = annotations.to_vec();
-        let mut solver_ms = 0u64;
-        for _ in 0..64 {
-            let mut candidate = program.clone();
-            if apply_annotations(&mut candidate, &current).is_err() {
-                return (candidate, current, solver_ms);
-            }
-            // Pruning covers every function's obligations, so a false
-            // candidate on a non-entry loop is pruned here too.
-            let per_function = match vc::elaborate_all(
-                &candidate,
-                &self.entry,
-                &self.goal,
-                self.req.budget.solver_timeout_s,
-                self.req.determinism.seed,
-            ) {
-                Ok(v) => v,
-                Err(_) => return (candidate, current, solver_ms),
-            };
-            let vc = merge_vcs(&per_function);
-            let report = self.check_round(&vc);
-            solver_ms = solver_ms.saturating_add(report.solver_ms);
-            let mut drop: Vec<(String, usize, String)> = Vec::new();
-            for o in &vc.obligations {
-                if report.outcomes.get(&o.id) != Some(&Outcome::Refuted) {
-                    continue;
-                }
-                if o.kind != "init" && o.kind != "preserve" {
-                    continue;
-                }
-                if let Some((target, idx, kind)) = obligation_candidate(&o.id) {
-                    // Only proposer-supplied candidates are prunable.
-                    if idx >= fixed.get(&target).copied().unwrap_or(0) {
-                        drop.push((target, idx, kind));
-                    }
-                }
-            }
-            if drop.is_empty() {
-                return (candidate, current, solver_ms);
-            }
-            // Remove the named candidates. Indices refer to the pre-drop
-            // ordering, so the marking pass computes each candidate's index once
-            // and never renumbers mid-flight.
-            let mut drop_set: BTreeMap<String, std::collections::BTreeSet<usize>> = BTreeMap::new();
-            for (target, idx, _) in &drop {
-                drop_set.entry(target.clone()).or_default().insert(*idx);
-            }
-            let mut counters: BTreeMap<String, usize> = BTreeMap::new();
-            for a in current.iter_mut() {
-                if a.kind != "invariant" {
-                    continue;
-                }
-                let cursor = counters.entry(a.target.clone()).or_insert(0);
-                if drop_set
-                    .get(&a.target)
-                    .map(|s| s.contains(cursor))
-                    .unwrap_or(false)
-                {
-                    a.kind = "dropped".into();
-                }
-                *cursor += 1;
-            }
-            current.retain(|a| a.kind != "dropped");
-        }
-        let mut candidate = program.clone();
-        let _ = apply_annotations(&mut candidate, &current);
-        (candidate, current, solver_ms)
-    }
-
-    fn check_round(&self, vc: &VcSet) -> CheckReport {
-        let mut items: Vec<BatchItem> = vc
-            .obligations
-            .iter()
-            .map(|o| BatchItem {
-                script: o.smt.clone(),
-                probes: o.probes.clone(),
-            })
-            .collect();
-        for c in &vc.consistency {
-            items.push(BatchItem {
-                script: c.query.text(),
-                probes: Vec::new(),
-            });
-        }
-        let runs = self.cfg.checker.run_batch(&items);
-        let mut outcomes = BTreeMap::new();
-        let mut counterexamples = Vec::new();
-        let mut contradictory = Vec::new();
-        let mut undecided_consistency = Vec::new();
-        let mut errored_consistency = Vec::new();
-        let mut solver_ms = 0u64;
-        let mut transcript = String::new();
-        for (i, o) in vc.obligations.iter().enumerate() {
-            let run = runs.get(i);
-            let (outcome, values, digest) = match run {
-                Some(r) => {
-                    solver_ms = solver_ms.saturating_add(r.elapsed_ms);
-                    let outcome = match &r.sat {
-                        Sat::Sat => Outcome::Refuted,
-                        Sat::Unsat => Outcome::Discharged,
-                        Sat::Unknown => Outcome::Unknown,
-                        Sat::Timeout => Outcome::TimedOut,
-                        Sat::Error(e) => Outcome::Error(e.clone()),
-                    };
-                    (outcome, r.values.clone(), r.stdout_digest.clone())
-                }
-                None => (
-                    Outcome::Error("the checker returned no run for this obligation".into()),
-                    Vec::new(),
-                    String::new(),
-                ),
-            };
-            transcript.push_str(&format!(
-                "{}\t{}\t{}\n",
-                o.id,
-                outcome_name(&outcome),
-                digest
-            ));
-            if outcome == Outcome::Refuted {
-                if let Some(check) = vc.checks.iter().find(|c| c.id == o.id) {
-                    let class = match o.kind.as_str() {
-                        "init" | "preserve" => FailureClass::UnsoundInvariant,
-                        // A bounded-check refutation is a real execution: the
-                        // property is false of the code, not merely unproved.
-                        "assert" | "bmc" => FailureClass::SpecBug,
-                        _ => FailureClass::InsufficientInvariant,
-                    };
-                    if let Some(ce) =
-                        classify::counterexample(o, check, class, &values, o.kind == "bmc")
-                    {
-                        counterexamples.push(ce);
-                    }
-                }
-            }
-            outcomes.insert(o.id.clone(), outcome);
-        }
-        for (j, c) in vc.consistency.iter().enumerate() {
-            let run = runs.get(vc.obligations.len() + j);
-            if let Some(r) = run {
-                solver_ms = solver_ms.saturating_add(r.elapsed_ms);
-                transcript.push_str(&format!(
-                    "{}\tconsistency:{}\t{}\n",
-                    c.id,
-                    match r.sat {
-                        Sat::Sat => "sat",
-                        Sat::Unsat => "unsat",
-                        Sat::Unknown => "unknown",
-                        Sat::Timeout => "timeout",
-                        Sat::Error(_) => "error",
-                    },
-                    r.stdout_digest
-                ));
-            }
-            // Only `sat` is a consistency pass. `unsat` is a contradictory
-            // (unsound) invariant set, and anything else — `unknown`, a
-            // timeout, an error, or no run at all — means the invariant set
-            // was *not* shown consistent, so it blocks `proved` all the same.
-            // The transcript row above is unchanged.
-            match run.map(|r| &r.sat) {
-                Some(Sat::Sat) => {}
-                Some(Sat::Unsat) => contradictory.push(c.id.clone()),
-                Some(Sat::Unknown) | Some(Sat::Timeout) => undecided_consistency.push(c.id.clone()),
-                Some(Sat::Error(_)) | None => errored_consistency.push(c.id.clone()),
-            }
-        }
-        CheckReport {
-            outcomes,
-            counterexamples,
-            contradictory,
-            undecided_consistency,
-            errored_consistency,
-            solver_ms,
-            transcript,
-        }
-    }
-
-    fn bmc_result(&mut self) -> BmcResult {
-        if let Some(b) = &self.bmc {
-            return b.clone();
-        }
-        // Loop-free units need no unrolling, and their obligations are exact:
-        // the same bounded check still decides whether a refutation is a real
-        // execution rather than an artefact of a weak invariant.
-        // The bounded check covers every function in the unit, so a
-        // refuted obligation of a non-entry function is upgraded with a real
-        // witnessed execution too, not only the entry's.
-        let per_function = match vc::bounded_check_all(
-            &self.program,
-            &self.entry,
-            &self.goal,
-            self.cfg.bmc_depth.max(1),
-            self.req.budget.solver_timeout_s,
-            self.req.determinism.seed,
-        ) {
-            Ok(v) => v,
-            Err(_) => {
-                self.bmc = Some(BmcResult::not_run());
-                return BmcResult::not_run();
-            }
-        };
-        let vc = merge_vcs(&per_function);
-        let report = self.check_round(&vc);
-        self.solver_ms = self.solver_ms.saturating_add(report.solver_ms);
-        let mut violation = None;
-        let mut undecided = false;
-        for o in &vc.obligations {
-            match report.outcomes.get(&o.id) {
-                Some(Outcome::Refuted) => {
-                    if let Some(ce) = report
-                        .counterexamples
-                        .iter()
-                        .find(|c| c.obligation == o.id)
-                        .cloned()
-                    {
-                        violation = Some(ce);
-                        break;
-                    }
-                }
-                Some(Outcome::Unknown) | Some(Outcome::TimedOut) => undecided = true,
-                _ => {}
-            }
-        }
-        let result = BmcResult {
-            depth: self.cfg.bmc_depth.max(1),
-            violation,
-            undecided,
-        };
-        self.bmc = Some(result.clone());
-        result
-    }
-
-    fn build_certificate(&self, vc: &VcSet, report: &CheckReport) -> Option<Certificate> {
-        let mut statuses = BTreeMap::new();
-        for o in &vc.obligations {
-            let status = match report.outcomes.get(&o.id) {
-                Some(Outcome::Discharged) => ObligationStatus::Discharged,
-                Some(Outcome::Refuted) => ObligationStatus::Refuted,
-                Some(Outcome::Unknown) => ObligationStatus::Unknown,
-                Some(Outcome::TimedOut) => ObligationStatus::TimedOut,
-                _ => ObligationStatus::Error,
-            };
-            statuses.insert(o.id.clone(), status);
-        }
-        let backend = cert::BackendPin {
-            name: "smtlib2".into(),
-            version: self.cfg.checker.version.clone(),
-            binary_digest: self.cfg.checker.binary_digest.clone(),
-            command: self.cfg.checker.spec.command.clone(),
-        };
-        Certificate::build(
-            self.req.property.clone(),
-            self.entry.clone(),
-            self.req.determinism.seed,
-            self.req.budget.solver_timeout_s,
-            self.source_digest.clone(),
-            self.source_pins.clone(),
-            self.annotations.clone(),
-            backend,
-            &vc.obligations,
-            &statuses,
-            &report.transcript,
-            &self.cfg.recheck_command,
-        )
-        .ok()
-    }
-
-    fn load_source(&mut self) -> Result<(), String> {
-        let mut all = Vec::new();
-        let mut pins = Vec::new();
-        for f in &self.req.source.files {
-            let text = match &f.text {
-                Some(t) => t.clone(),
-                None => std::fs::read_to_string(&f.path)
-                    .map_err(|e| format!("cannot read source {:?}: {e}", f.path))?,
-            };
-            pins.push(SourcePin {
-                path: f.path.clone(),
-                digest: cert::sha256_tag(&text),
-                bytes: u64::try_from(text.len()).unwrap_or(u64::MAX),
-            });
-            all.push(text);
-        }
-        self.source_text = all.join("\n");
-        self.source_digest = cert::sha256_tag(&self.source_text);
-        self.source_pins = pins;
-        Ok(())
-    }
-
-    fn build_goal(&mut self) -> Result<(), String> {
-        self.goal = goal_from_property(&self.req.property)?;
-        Ok(())
-    }
-
-    fn precheck(&self) -> Precheck {
-        // Every function's precondition conjunction is tested, not only
-        // the entry's — a vacuous `requires` on any function in the unit makes
-        // that function's obligations meaningless, so it is refused for the
-        // whole unit.
-        let per_function = match vc::elaborate_all(
-            &self.program,
-            &self.entry,
-            &self.goal,
-            self.req.budget.solver_timeout_s,
-            self.req.determinism.seed,
-        ) {
-            Ok(v) => v,
-            Err(e) => {
-                // A ceiling refusal keeps its own class here instead of
-                // collapsing into the generic unsupported-feature one.
-                if matches!(e, vc::ElabError::Ceiling(_)) {
-                    return Precheck::Ceiling(e.to_string());
-                }
-                return Precheck::Error(format!("the unit could not be elaborated: {e}"));
-            }
-        };
-        for (name, set) in &per_function {
-            let Some(q) =
-                set.precondition_query(self.req.budget.solver_timeout_s, self.req.determinism.seed)
-            else {
-                continue;
-            };
-            let run = self.cfg.checker.run(&q);
-            match run.sat {
-                Sat::Sat => {}
-                Sat::Unsat => {
-                    return Precheck::Inconsistent(format!(
-                        "function {name}: the preconditions/assumptions are unsatisfiable, so \
-                         every property of {name} holds vacuously; refusing to report a proof \
-                         of a vacuous specification"
-                    ))
-                }
-                Sat::Unknown | Sat::Timeout => {
-                    return Precheck::Unknown(format!(
-                        "function {name}: the solver could not decide whether the preconditions \
-                         are satisfiable"
-                    ))
-                }
-                Sat::Error(e) => return Precheck::Error(format!("the checker could not run: {e}")),
-            }
-        }
-        Precheck::Consistent
     }
 
     fn out_of_wall_clock(&self) -> bool {
@@ -935,16 +522,22 @@ impl Driver {
     }
 
     fn provenance(&self) -> Provenance {
+        self.provenance_with_version(crate::types::AIS_VERSION)
+    }
+
+    fn provenance_with_version(&self, ais_version: &str) -> Provenance {
+        let caps = self.backend.capabilities();
+        let pin = self.backend.toolchain_pin();
         Provenance {
             proposer: self.proposer_label.clone(),
             refiner: self.refiner_label.clone(),
-            backend: "smtlib2".into(),
-            backend_version: self.cfg.checker.version.clone(),
-            backend_digest: self.cfg.checker.binary_digest.clone(),
+            backend: caps.name.to_string(),
+            backend_version: pin.version,
+            backend_digest: pin.primary_binary_digest,
             source_digest: self.source_digest.clone(),
             seed: self.req.determinism.seed,
             temperature: self.req.determinism.temperature.clone(),
-            ais_version: crate::types::AIS_VERSION.into(),
+            ais_version: ais_version.into(),
         }
     }
 
@@ -974,53 +567,73 @@ impl Driver {
     fn finish_proved(
         &self,
         assessment: Assessment,
-        certificate: Option<Certificate>,
+        cert_result: Result<CertificateDoc, String>,
     ) -> DriverOutcome {
-        let cert_ref = certificate.as_ref().map(|c| CertificateRef {
-            format: c.format.clone(),
-            checker: c.body.backend.name.clone(),
-            blob: c.blob.clone(),
-            digest: c.digest.clone(),
+        let (cert_doc, cert_error) = match cert_result {
+            Ok(doc) => (Some(doc), None),
+            Err(err) => (None, Some(err)),
+        };
+        let cert_ref = cert_doc.as_ref().map(|doc| match doc {
+            CertificateDoc::V1(c) => CertificateRef {
+                format: c.format.clone(),
+                checker: c.body.backend.name.clone(),
+                blob: c.blob.clone(),
+                digest: c.digest.clone(),
+            },
+            CertificateDoc::V2(c) => CertificateRef {
+                format: c.format.clone(),
+                checker: c.body.toolchain.name.clone(),
+                blob: c.blob.clone(),
+                digest: c.digest.clone(),
+            },
         });
+        let certificate = cert_doc.as_ref().and_then(|doc| match doc {
+            CertificateDoc::V1(c) => Some(c.clone()),
+            CertificateDoc::V2(_) => None,
+        });
+        let ais_version = match cert_doc.as_ref() {
+            Some(CertificateDoc::V2(_)) => crate::types::AIS_V2_VERSION,
+            Some(CertificateDoc::V1(_)) | None => crate::types::AIS_VERSION,
+        };
+        let has_cert = cert_doc.is_some();
         let response = Response {
-            verdict: if certificate.is_some() {
+            verdict: if has_cert {
                 Verdict::Proved
             } else {
                 Verdict::Unsupported
             },
-            // The primitive never infers a postcondition. A `kind: infer`
-            // request proves the unit's own `ensures` exactly like
-            // `postcondition`, and the response says so here.
             inferred: false,
             annotations: self.annotations.clone(),
             certificate: cert_ref,
             counterexamples: self.cexs.clone(),
             rounds: self.rounds.clone(),
             cost: self.cost(),
-            provenance: self.provenance(),
-            failure: if certificate.is_some() {
-                None
-            } else {
-                Some(Failure {
+            provenance: self.provenance_with_version(ais_version),
+            failure: cert_error.map(|err| {
+                let detail = if assessment.message.trim().is_empty() {
+                    err
+                } else {
+                    format!("{err} ({})", assessment.message)
+                };
+                Failure {
                     class: FailureClass::UnsupportedFeature,
                     message: format!(
-                        "every obligation discharged but the certificate could not be built: {}",
-                        assessment.message
+                        "every obligation discharged but the certificate could not be built: {detail}"
                     ),
                     obligations: assessment.failed,
                     needs_human: true,
-                })
-            },
+                }
+            }),
         };
         DriverOutcome {
             response: self.emit(response),
             certificate,
+            certificate_doc: cert_doc,
         }
     }
 
     fn finish(&self, assessment: Assessment) -> DriverOutcome {
         let mut verdict = assessment.verdict;
-        // A failure to prove is never a pass, and an escalation always says so.
         if verdict == Verdict::Proved {
             verdict = Verdict::BudgetExhausted;
         }
@@ -1043,6 +656,7 @@ impl Driver {
         DriverOutcome {
             response: self.emit(response),
             certificate: None,
+            certificate_doc: None,
         }
     }
 
@@ -1066,42 +680,8 @@ impl Driver {
         DriverOutcome {
             response: self.emit(response),
             certificate: None,
+            certificate_doc: None,
         }
-    }
-}
-
-enum Precheck {
-    Consistent,
-    Inconsistent(String),
-    Unknown(String),
-    /// The unit parses but uses `old(...)`, a call or a `lemma` block — an
-    /// expressiveness ceiling, kept in its own class rather than misreported
-    /// as an unsupported feature.
-    Ceiling(String),
-    Error(String),
-}
-
-struct CheckReport {
-    outcomes: BTreeMap<String, Outcome>,
-    counterexamples: Vec<Counterexample>,
-    contradictory: Vec<String>,
-    /// Loops whose consistency probe the solver could not decide
-    /// (`unknown` or a timeout). An undecided probe is not a consistency pass,
-    /// so the round may not report `proved` on it.
-    undecided_consistency: Vec<String>,
-    /// Loops whose consistency probe errored, or produced no run at all.
-    errored_consistency: Vec<String>,
-    solver_ms: u64,
-    transcript: String,
-}
-
-fn outcome_name(o: &Outcome) -> &'static str {
-    match o {
-        Outcome::Discharged => "unsat/discharged",
-        Outcome::Refuted => "sat/refuted",
-        Outcome::Unknown => "unknown",
-        Outcome::TimedOut => "timeout",
-        Outcome::Error(_) => "error",
     }
 }
 
@@ -1307,5 +887,163 @@ mod tests {
         assert_eq!(base[1].kind, "variant");
         let fixed = fixed_counts(&base);
         assert_eq!(fixed.get("loop1"), Some(&1));
+    }
+
+    struct CertFailingBackend;
+
+    impl ProofBackend for CertFailingBackend {
+        fn capabilities(&self) -> crate::backend::BackendCapabilities {
+            crate::backend::BackendCapabilities {
+                name: "cert-fail-stub",
+                languages: vec!["stub"],
+                mechanism: crate::cert::DeductiveMechanism::SmtVerdict,
+                trust_tier: crate::cert::TrustTier::FormalDeductive,
+                limits: Vec::new(),
+            }
+        }
+
+        fn toolchain_pin(&self) -> crate::cert::ToolchainPin {
+            crate::cert::ToolchainPin {
+                name: "stub".into(),
+                version: "1.0.0".into(),
+                primary_binary_digest: "sha256:00".into(),
+                toolchain_id: Some("stub-1".into()),
+                command: vec!["stub".into()],
+                components: Vec::new(),
+            }
+        }
+
+        fn admit(
+            &self,
+            unit: &BackendUnit,
+            property: &crate::types::Property,
+        ) -> Result<PreparedUnit, crate::backend::AdmitError> {
+            Ok(PreparedUnit {
+                entry: "f".into(),
+                language: "stub".into(),
+                unit: unit.clone(),
+                property: property.clone(),
+                program: None,
+                goal: None,
+                source_text: String::new(),
+                legacy_source_digest: unit.source_digest.clone(),
+                legacy_source_pins: unit.source_pins.clone(),
+                annotations: Vec::new(),
+            })
+        }
+
+        fn describe_targets(&self, _unit: &PreparedUnit) -> Vec<crate::propose::LoopBrief> {
+            Vec::new()
+        }
+
+        fn precheck(&self, _unit: &PreparedUnit, _timeout: Duration, _seed: u64) -> Precheck {
+            Precheck::Consistent
+        }
+
+        fn apply_annotations(
+            &self,
+            unit: &PreparedUnit,
+            _annotations: &[Annotation],
+        ) -> Result<PreparedUnit, String> {
+            Ok(unit.clone())
+        }
+
+        fn check(
+            &self,
+            _unit: &PreparedUnit,
+            _timeout: Duration,
+            _seed: u64,
+        ) -> crate::backend::CheckResult {
+            let mut outcomes = BTreeMap::new();
+            outcomes.insert("f.post0".into(), ObligationStatus::Discharged);
+            crate::backend::CheckResult {
+                obligations: vec![crate::types::Obligation {
+                    id: "f.post0".into(),
+                    function: "f".into(),
+                    kind: "exit".into(),
+                    smt: "(check-sat)".into(),
+                    probes: Vec::new(),
+                }],
+                outcomes,
+                counterexamples: Vec::new(),
+                contradictory: Vec::new(),
+                undecided_consistency: Vec::new(),
+                errored_consistency: Vec::new(),
+                solver_ms: 1,
+                transcript: String::new(),
+                assessment: Assessment {
+                    class: FailureClass::SpecBug,
+                    verdict: Verdict::Proved,
+                    failed: Vec::new(),
+                    message: "all obligations discharged".into(),
+                },
+                vc: None,
+            }
+        }
+
+        fn recheck(
+            &self,
+            _cert: &CertificateDoc,
+            _sources: &[(String, Vec<u8>)],
+            _mode: crate::cert::RecheckMode,
+        ) -> crate::cert::RecheckOutcome {
+            unreachable!("not used in driver cert-error test")
+        }
+
+        fn build_certificate(
+            &self,
+            _unit: &PreparedUnit,
+            _result: &crate::backend::CheckResult,
+            _seed: u64,
+            _timeout_s: u64,
+            _recheck_command: &str,
+        ) -> Result<CertificateDoc, String> {
+            Err("certificate encoder refused payload".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn build_certificate_error_is_surfaced_in_failure_message() {
+        let req = Request {
+            source: crate::types::Source {
+                language: "stub".into(),
+                files: vec![crate::types::FileSpec {
+                    path: "u.stub".into(),
+                    text: Some("fn f() {}".into()),
+                }],
+                entry: Some("f".into()),
+            },
+            property: crate::types::Property::default(),
+            backend: crate::types::BackendSpec {
+                name: "cert-fail-stub".into(),
+                binary: None,
+                version: None,
+            },
+            budget: crate::types::Budget::default(),
+            determinism: crate::types::Determinism::default(),
+            emit: Vec::new(),
+        };
+        let cfg = BackendDriverConfig {
+            use_pool: false,
+            ..BackendDriverConfig::deterministic()
+        };
+        let outcome = run_with_backend(req, Arc::new(CertFailingBackend), cfg).await;
+        assert_eq!(outcome.response.verdict, Verdict::Unsupported);
+        assert!(outcome.certificate.is_none());
+        assert!(outcome.certificate_doc.is_none());
+        let failure = outcome.response.failure.expect("failure must be populated");
+        assert_eq!(failure.class, FailureClass::UnsupportedFeature);
+        assert!(
+            failure
+                .message
+                .contains("certificate encoder refused payload"),
+            "missing build_certificate error in failure message: {}",
+            failure.message
+        );
+        assert!(
+            failure.message.contains("all obligations discharged"),
+            "assessment context lost: {}",
+            failure.message
+        );
     }
 }

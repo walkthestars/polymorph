@@ -352,26 +352,48 @@ pub fn plan_commits(
     order_groups(groups, deps)
 }
 
-/// One `git -C <repo> <args>` call: piped stdio, stderr folded into the error. Paths only, no
-/// secrets exist here (mirrors `delegate::worktree::git`; not imported — delegate is not a tools
-/// dep, stated).
+/// Hardened `git -C <repo> <args>` call using `git_safe`, scrubbed env, and
+/// process-tree reaping with a bounded wall-clock timeout.
 async fn git_out(repo: &Path, args: &[&str]) -> anyhow::Result<String> {
-    let out = tokio::process::Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .output()
-        .await
-        .map_err(|e| anyhow::anyhow!("split: cannot spawn git for {}: {e}", repo.display()))?;
-    if !out.status.success() {
+    let env_policy = polymorph_core::env_scrub::EnvScrubPolicy::default();
+    let timeout = std::time::Duration::from_secs(30);
+    let limit = polymorph_core::proc_tree::OutputLimit::default();
+    let out = polymorph_core::git_safe::run_git_tokio(
+        Some(repo),
+        args,
+        false,
+        &env_policy,
+        timeout,
+        limit,
+    )
+    .await
+    .map_err(|e| {
+        anyhow::anyhow!(
+            "split: git {} failed for {}: {e}",
+            args.join(" "),
+            repo.display()
+        )
+    })?;
+    if out.timed_out {
+        anyhow::bail!(
+            "split: git {} timed out for {}",
+            args.join(" "),
+            repo.display()
+        );
+    }
+    let Some(status) = out.status else {
+        anyhow::bail!(
+            "split: git {} exited without status for {}",
+            args.join(" "),
+            repo.display()
+        );
+    };
+    if !status.success() {
         anyhow::bail!(
             "split: git {} failed for {} ({}): {} {}",
             args.join(" "),
             repo.display(),
-            out.status,
+            status,
             String::from_utf8_lossy(&out.stdout).trim(),
             String::from_utf8_lossy(&out.stderr).trim()
         );

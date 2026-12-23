@@ -6,8 +6,8 @@
 //! tokens, reproducible byte for byte. That is deliberate — the scoreboard
 //! measures the primitive, not the model behind it.
 //!
-//! Scope honesty: this is a small curated corpus (14 cases) built for this
-//! chunk. It is *not* Code2Inv, Lemur or VERINA, and the numbers below must not
+//! Scope honesty: this is a small curated corpus (14 cases).
+//! It is *not* Code2Inv, Lemur or VERINA, and the numbers below must not
 //! be compared with published results on those corpora. What it does show is
 //! which shapes the v1 fragment handles, which it refuses, and that nothing is
 //! ever reported `proved` without a discharged obligation set.

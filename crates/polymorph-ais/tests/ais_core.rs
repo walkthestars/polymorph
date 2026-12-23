@@ -802,7 +802,7 @@ async fn old_in_a_postcondition_reports_the_expressiveness_ceiling() {
         return;
     };
     // `old(...)` parses, so it is refused at elaboration as an
-    // expressiveness ceiling — the construct and function named — instead of
+    // expressiveness ceiling (naming the construct and function) instead of
     // misreporting a parse error as `unsupported_feature`.
     let source = "fn f(x: int) -> int\n  ensures result == old(x)\n{\n  return x;\n}\n";
     let out = driver::run(

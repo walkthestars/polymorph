@@ -26,8 +26,9 @@ use std::path::{Component, Path};
 use std::sync::Arc;
 
 use crate::binding::{
-    compact_tool_history, extract_verdict, forensic_logs_enabled, registry_call, to_genai_tools,
-    AgenticTurnFn, FedResult, LiveAgenticTurn, LlmTarget, ToolHistoryBudget, DEFAULT_RULE_RETRIES,
+    compact_tool_history, extract_verdict, forensic_logs_enabled, fresh_untrusted_nonce,
+    registry_call, to_genai_tools, verdict_request_options, wrap_untrusted_data, AgenticTurnFn,
+    FedResult, LiveAgenticTurn, LlmTarget, ToolHistoryBudget, DEFAULT_RULE_RETRIES,
     MAX_CALLS_PER_TURN,
 };
 
@@ -232,13 +233,23 @@ impl ToolReviewTurnRunner {
         self.log.lock().map(|l| l.clone()).unwrap_or_default()
     }
 
-    /// The tool loop; the report fills in as it goes (kept on errors too).
+    /// The tool loop; the report and accumulated token usage fill in as it goes
+    /// (kept on errors too). Returns the final verdict text.
     async fn review(
         &self,
         ctx: &polymorph_delegate::TurnContext,
         report: &mut ReviewToolReport,
+        usage: &mut Option<polymorph_core::TokenUsage>,
     ) -> anyhow::Result<String> {
         use genai::chat::ChatMessage;
+        let nonce = fresh_untrusted_nonce();
+        let verdict_opts = verdict_request_options();
+        let accumulate = |acc: &mut Option<polymorph_core::TokenUsage>,
+                          u: Option<polymorph_core::TokenUsage>| {
+            if let Some(next) = u {
+                *acc = Some(acc.map_or(next, |cur| cur.saturating_add(next)));
+            }
+        };
         let tool_ctx = polymorph_tools::ToolCallContext::new(
             ctx.workdir.clone(),
             self.gate.clone(),
@@ -277,14 +288,16 @@ impl ToolReviewTurnRunner {
                     report.tool_free_fallback = true;
                     let turn = self
                         .turn
-                        .turn(messages.clone(), Vec::new(), &ctx.cancel)
+                        .turn_with_opts(messages.clone(), Vec::new(), &ctx.cancel, &verdict_opts)
                         .await?;
+                    accumulate(usage, turn.usage);
                     report.dropped_calls += turn.tool_calls.len() as u32;
                     last_text = turn.text;
                     break;
                 }
                 Err(e) => return Err(e),
             };
+            accumulate(usage, turn.usage);
             if turn.aborted {
                 anyhow::bail!("review turn cancelled");
             }
@@ -317,7 +330,9 @@ impl ToolReviewTurnRunner {
             }
             messages.push(assistant);
             for tc in &batch {
-                let (resp, outcome, target) = self.execute(tc, &tool_ctx, report).await;
+                let (mut resp, outcome, target) = self.execute(tc, &tool_ctx, report).await;
+                let raw_content = resp.content.clone();
+                resp.content = wrap_untrusted_data(&nonce, &raw_content);
                 report.calls += 1;
                 if outcome != "ok" {
                     report.refused += 1;
@@ -343,7 +358,7 @@ impl ToolReviewTurnRunner {
                         .flatten()
                         .map(str::to_string),
                     body: if self.history.budget_bytes > 0 {
-                        resp.content.clone()
+                        raw_content
                     } else {
                         String::new()
                     },
@@ -395,8 +410,9 @@ impl ToolReviewTurnRunner {
             messages.push(ChatMessage::user(FINAL_VERDICT_PROMPT.to_string()));
             let turn = self
                 .turn
-                .turn(messages.clone(), Vec::new(), &ctx.cancel)
+                .turn_with_opts(messages.clone(), Vec::new(), &ctx.cancel, &verdict_opts)
                 .await?;
+            accumulate(usage, turn.usage);
             if turn.aborted {
                 anyhow::bail!("review turn cancelled");
             }
@@ -409,12 +425,96 @@ impl ToolReviewTurnRunner {
             }
             last_text = turn.text;
         }
-        let (text, dropped) = cite_or_drop(&last_text, &ctx.brief, &ctx.workdir, &report.inspected);
-        for line in &dropped {
-            log_dropped_finding(line);
+        // One-shot tool-free verdict repair retry on strict parse/schema error.
+        if let Err(parse_err) = extract_verdict(&last_text) {
+            if !ctx.cancel.is_cancelled() {
+                messages.push(ChatMessage::assistant(last_text.clone()));
+                messages.push(ChatMessage::user(format!(
+                    "Your previous reply was rejected by the strict verdict parser: {parse_err}. Reply NOW with ONLY a valid JSON verdict object matching the verdict_v1 schema (`verdict`, `findings`, `confidence`) — no prose, no extra fences, no tool calls."
+                )));
+                let turn = self
+                    .turn
+                    .turn_with_opts(messages.clone(), Vec::new(), &ctx.cancel, &verdict_opts)
+                    .await?;
+                accumulate(usage, turn.usage);
+                if turn.aborted {
+                    anyhow::bail!("review turn cancelled");
+                }
+                if !turn.tool_calls.is_empty() {
+                    report.dropped_calls += turn.tool_calls.len() as u32;
+                }
+                last_text = turn.text;
+            }
         }
-        report.dropped_findings = dropped;
-        Ok(text)
+        match cite_or_drop(&last_text, &ctx.brief, &ctx.workdir, &report.inspected) {
+            CiteOrDropOutcome::Kept { text, dropped } => {
+                for line in &dropped {
+                    log_dropped_finding(line);
+                }
+                report.dropped_findings = dropped;
+                Ok(text)
+            }
+            CiteOrDropOutcome::FailEmptied { dropped } => {
+                for line in &dropped {
+                    log_dropped_finding(line);
+                }
+                report.dropped_findings = dropped.clone();
+                if ctx.cancel.is_cancelled() {
+                    anyhow::bail!("review turn cancelled");
+                }
+                // Fail-closed: allow at most ONE corrective tool-free turn
+                // demanding verified in-scope citations; never flip Fail to Pass.
+                let dropped_list = dropped.join("; ");
+                messages.push(ChatMessage::assistant(last_text.clone()));
+                messages.push(ChatMessage::user(format!(
+                    "All findings in your `fail` verdict were dropped as out-of-scope or unverified ({dropped_list}). Reply NOW with ONLY a valid JSON verdict object containing verified in-scope citations from ARTIFACT UNDER REVIEW or files you inspected via tools — no prose, no tool calls."
+                )));
+                let turn = self
+                    .turn
+                    .turn_with_opts(messages, Vec::new(), &ctx.cancel, &verdict_opts)
+                    .await?;
+                accumulate(usage, turn.usage);
+                if turn.aborted {
+                    anyhow::bail!("review turn cancelled");
+                }
+                if !turn.tool_calls.is_empty() {
+                    report.dropped_calls += turn.tool_calls.len() as u32;
+                }
+                let corrective_text = turn.text;
+                if let Err(parse_err) = extract_verdict(&corrective_text) {
+                    anyhow::bail!(
+                        "reviewer verdict invalid after cite-or-drop corrective turn: {parse_err}"
+                    );
+                }
+                match cite_or_drop(
+                    &corrective_text,
+                    &ctx.brief,
+                    &ctx.workdir,
+                    &report.inspected,
+                ) {
+                    CiteOrDropOutcome::Kept {
+                        text,
+                        dropped: more,
+                    } => {
+                        for line in &more {
+                            log_dropped_finding(line);
+                        }
+                        report.dropped_findings.extend(more);
+                        Ok(text)
+                    }
+                    CiteOrDropOutcome::FailEmptied { dropped: still } => {
+                        for line in &still {
+                            log_dropped_finding(line);
+                        }
+                        let count = still.len();
+                        report.dropped_findings.extend(still);
+                        anyhow::bail!(
+                            "reviewer verdict invalid: cite-or-drop emptied all {count} finding(s) from fail verdict after corrective turn"
+                        )
+                    }
+                }
+            }
+        }
     }
 
     /// One call: allowlist, workdir scope, per-call bounds, then the
@@ -527,11 +627,15 @@ impl polymorph_delegate::TurnRunner for ToolReviewTurnRunner {
         ctx: polymorph_delegate::TurnContext,
     ) -> anyhow::Result<polymorph_delegate::TurnOutput> {
         let mut report = ReviewToolReport::default();
-        let reviewed = self.review(&ctx, &mut report).await;
+        let mut usage: Option<polymorph_core::TokenUsage> = None;
+        let reviewed = self.review(&ctx, &mut report, &mut usage).await;
         // One report per call, failed turns included, so the CLI's
         // round mapping stays aligned with the reviewer calls.
         if let Ok(mut log) = self.log.lock() {
             log.push(report.clone());
+        }
+        if reviewed.is_err() {
+            crate::r#loop::record_turn_usage(usage);
         }
         let text = reviewed?;
         Ok(polymorph_delegate::TurnOutput {
@@ -546,6 +650,7 @@ impl polymorph_delegate::TurnRunner for ToolReviewTurnRunner {
                 "verdict_text": text,
                 "review_tools": report.to_json(),
             })),
+            usage,
         })
     }
 }
@@ -691,19 +796,20 @@ fn workdir_relative(workdir: &Path, path: &Path) -> Option<String> {
     Some(full[base.len()..].join("/"))
 }
 
-/// Scope check of one path argument: a file path inside the workdir
-/// (relative, or absolute under it). URL schemes (`web://`, `gh://`, …)
-/// and paths outside the workdir are refused. Ok = the relative spelling.
+/// Scope check of one path argument: canonically contained inside `workdir`
+/// via [`polymorph_core::path_guard::contain_within`]. Rejects URL schemes,
+/// parent traversal, symlink/junction escapes, NUL bytes, NTFS ADS, trailing
+/// dots/spaces, and reserved device names. Ok = the relative `/`-separated spelling.
 fn confine(workdir: &Path, raw: &str) -> Result<String, String> {
     if raw.contains("://") {
         return Err(format!(
             "{raw:?} is a URL; the reviewer reads only files in the workdir"
         ));
     }
-    let resolved = polymorph_tools::resolve_tool_path(workdir, raw);
-    let workdir = std::path::absolute(workdir).unwrap_or_else(|_| workdir.to_path_buf());
-    let resolved = std::path::absolute(&resolved).unwrap_or(resolved);
-    workdir_relative(&workdir, &resolved).ok_or_else(|| {
+    let contained = polymorph_core::path_guard::contain_within(workdir, Path::new(raw))
+        .map_err(|e| format!("{raw:?} rejected by path containment: {e}"))?;
+    let canon_root = std::fs::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf());
+    workdir_relative(&canon_root, &contained).ok_or_else(|| {
         format!("{raw:?} is outside the workdir; the reviewer reads only the workdir")
     })
 }
@@ -819,19 +925,32 @@ fn finding_in_scope(file: &str, scope: &str, workdir: &str, inspected: &[String]
     })
 }
 
+/// Result of [`cite_or_drop`] enforcing fail-closed semantics: a `Fail` verdict
+/// whose findings are all dropped never converts into a `Pass`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CiteOrDropOutcome {
+    /// Either nothing was dropped, unparseable text passed through untouched,
+    /// or at least one finding survived (or original verdict was `Pass`).
+    Kept { text: String, dropped: Vec<String> },
+    /// Every finding in a `Fail` verdict was dropped as unverified/out-of-scope.
+    FailEmptied { dropped: Vec<String> },
+}
+
 /// Cite-or-drop with teeth: drop every finding whose file is neither in the reviewed text nor among
-/// the inspected files. Returns the verdict text to judge — the RAW text, untouched, unless
-/// something was dropped (then the filtered verdict re-serialized; a fail left with no findings
-/// becomes a pass: what remains is hypotheses only) — and the dropped findings' one-liners.
-/// Unparseable text passes through for the loop to judge invalid as usual.
-pub(crate) fn cite_or_drop(
+/// the inspected files. Never converts a `Fail` verdict to `Pass` when all findings are dropped —
+/// returns [`CiteOrDropOutcome::FailEmptied`] instead. Unparseable text passes through for the
+/// caller to handle as invalid.
+pub fn cite_or_drop(
     text: &str,
     brief: &str,
     workdir: &Path,
     inspected: &[String],
-) -> (String, Vec<String>) {
+) -> CiteOrDropOutcome {
     let Ok(verdict) = extract_verdict(text) else {
-        return (text.to_string(), Vec::new());
+        return CiteOrDropOutcome::Kept {
+            text: text.to_string(),
+            dropped: Vec::new(),
+        };
     };
     let scope = reviewed_scope(brief);
     let workdir = norm(&joined(&lexical(workdir)));
@@ -840,20 +959,27 @@ pub(crate) fn cite_or_drop(
         .into_iter()
         .partition(|f| finding_in_scope(&f.file, &scope, &workdir, inspected));
     if dropped.is_empty() {
-        return (text.to_string(), Vec::new());
+        return CiteOrDropOutcome::Kept {
+            text: text.to_string(),
+            dropped: Vec::new(),
+        };
     }
-    let kind = if kept.is_empty() {
-        polymorph_core::VerdictKind::Pass
-    } else {
-        verdict.verdict
-    };
+    let dropped_lines: Vec<String> = dropped.iter().map(finding_line).collect();
+    if kept.is_empty() && verdict.verdict == polymorph_core::VerdictKind::Fail {
+        return CiteOrDropOutcome::FailEmptied {
+            dropped: dropped_lines,
+        };
+    }
     let filtered = polymorph_core::Verdict {
-        verdict: kind,
+        verdict: verdict.verdict,
         findings: kept,
         confidence: verdict.confidence,
     };
     let text = serde_json::to_string(&filtered).unwrap_or_else(|_| text.to_string());
-    (text, dropped.iter().map(finding_line).collect())
+    CiteOrDropOutcome::Kept {
+        text,
+        dropped: dropped_lines,
+    }
 }
 
 #[cfg(test)]
@@ -1201,7 +1327,10 @@ mod tests {
         let results = fed(&turn.seen.lock().unwrap()[1].0);
         assert!(results[0].contains("read-only"), "{results:?}");
         assert!(results[4].contains("URL"), "{results:?}");
-        assert!(results[5].contains("outside the workdir"), "{results:?}");
+        assert!(
+            results[5].contains("escapes repository root"),
+            "{results:?}"
+        );
         assert!(report.inspected.is_empty());
     }
 
@@ -1240,8 +1369,8 @@ mod tests {
             read("r1"),
             read("r2"),
             read("r3"),
-            // The forced final turn: wrapped JSON, extracted as usual.
-            collected(&format!("Verdict:\n```json\n{PASS}\n```"), vec![]),
+            // The forced final turn: single fenced JSON block, no surrounding prose.
+            collected(&format!("```json\n{PASS}\n```"), vec![]),
         ]);
         let r = runner(turn.clone(), vec![], 2);
         let out = r.run_turn(ctx(dir.path(), BRIEF)).await.unwrap();
@@ -1335,25 +1464,30 @@ mod tests {
             "pub fn add(a: i32) -> i32 { a }\n",
         )
         .unwrap();
-        // Unverified: cites the callee without reading it.
-        let turn = ScriptTurn::new(vec![collected(
-            &fail_on("src/callee.rs", 1, "add needs a VkDevice"),
-            vec![],
-        )]);
+        // Unverified: cites the callee without reading it. Fail-closed: the
+        // harness asks once for verified in-scope citations and fails the round
+        // if the corrective turn still yields only unverified findings.
+        let turn = ScriptTurn::new(vec![
+            collected(&fail_on("src/callee.rs", 1, "add needs a VkDevice"), vec![]),
+            collected(&fail_on("src/still_unseen.rs", 2, "still guessed"), vec![]),
+        ]);
         let r = runner(turn, vec![], 4);
-        let out = r.run_turn(ctx(dir.path(), BRIEF)).await.unwrap();
-        let v = verdict_of(&out);
-        assert_eq!(v.verdict, polymorph_core::VerdictKind::Pass);
-        assert!(v.findings.is_empty());
-        let report = &r.reports()[0];
-        assert_eq!(report.dropped_findings.len(), 1);
+        let err = r
+            .run_turn(ctx(dir.path(), BRIEF))
+            .await
+            .err()
+            .expect("expected fail-closed error");
         assert!(
-            report.dropped_findings[0].contains("src/callee.rs:1"),
-            "{report:?}"
+            err.to_string().contains("cite-or-drop emptied"),
+            "expected fail-closed error, got: {err}"
         );
-        assert_eq!(
-            out.data.as_ref().unwrap()["review_tools"]["dropped_unverified"],
-            1
+        let report = &r.reports()[0];
+        assert!(
+            report
+                .dropped_findings
+                .iter()
+                .any(|line| line.contains("src/callee.rs:1")),
+            "{report:?}"
         );
         // Verified: the same finding after reading the callee stays, and
         // an in-artifact finding stays without any tool call.
@@ -1394,17 +1528,27 @@ mod tests {
     #[test]
     fn cite_or_drop_scope_rules() {
         let wd = Path::new("/work/repo");
-        let (text, dropped) = cite_or_drop(PASS, BRIEF, wd, &[]);
-        assert_eq!(text, PASS);
-        assert!(dropped.is_empty());
+        assert_eq!(
+            cite_or_drop(PASS, BRIEF, wd, &[]),
+            CiteOrDropOutcome::Kept {
+                text: PASS.to_string(),
+                dropped: Vec::new(),
+            }
+        );
         // Unparseable text passes through untouched for the loop to judge.
-        let (text, dropped) = cite_or_drop("not json", BRIEF, wd, &[]);
-        assert_eq!(text, "not json");
-        assert!(dropped.is_empty());
+        assert_eq!(
+            cite_or_drop("not json", BRIEF, wd, &[]),
+            CiteOrDropOutcome::Kept {
+                text: "not json".to_string(),
+                dropped: Vec::new(),
+            }
+        );
         let keeps = |file: &str, inspected: &[&str]| {
             let inspected: Vec<String> = inspected.iter().map(|s| s.to_string()).collect();
-            let (_, dropped) = cite_or_drop(&fail_on(file, 1, "x"), BRIEF, wd, &inspected);
-            dropped.is_empty()
+            matches!(
+                cite_or_drop(&fail_on(file, 1, "x"), BRIEF, wd, &inspected),
+                CiteOrDropOutcome::Kept { dropped, .. } if dropped.is_empty()
+            )
         };
         // In the artifact path, any spelling of it.
         assert!(keeps("src/main.rs", &[]));
@@ -1421,6 +1565,47 @@ mod tests {
         // A longer name sharing a suffix is a different file.
         assert!(!keeps("xmain.rs", &[]));
         assert!(!keeps("src/main.rsx", &[]));
+    }
+
+    #[tokio::test]
+    async fn cite_or_drop_never_converts_fail_to_pass_when_all_findings_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let wd = dir.path();
+        let unverified = fail_on("src/hallucinated.rs", 9, "invented bug");
+        match cite_or_drop(&unverified, BRIEF, wd, &[]) {
+            CiteOrDropOutcome::FailEmptied { dropped } => {
+                assert_eq!(dropped.len(), 1);
+                assert!(dropped[0].contains("src/hallucinated.rs:9"), "{dropped:?}");
+            }
+            other => panic!("expected FailEmptied, got {other:?}"),
+        }
+
+        // Through ToolReviewTurnRunner: corrective turn still out-of-scope fails closed.
+        let turn_fail = ScriptTurn::new(vec![
+            collected(&unverified, vec![]),
+            collected(&fail_on("src/other_missing.rs", 3, "still unseen"), vec![]),
+        ]);
+        let r_fail = runner(turn_fail.clone(), vec![], 2);
+        let err = r_fail
+            .run_turn(ctx(wd, BRIEF))
+            .await
+            .err()
+            .expect("expected fail-closed error");
+        assert!(err.to_string().contains("cite-or-drop emptied"), "{err}");
+        assert_eq!(turn_fail.offered().len(), 2);
+        assert!(turn_fail.offered()[1].is_empty());
+
+        // Through ToolReviewTurnRunner: corrective turn supplying verified in-scope citation succeeds.
+        let turn_ok = ScriptTurn::new(vec![
+            collected(&unverified, vec![]),
+            collected(&fail_on("src/main.rs", 1, "real issue in artifact"), vec![]),
+        ]);
+        let r_ok = runner(turn_ok, vec![], 2);
+        let out = r_ok.run_turn(ctx(wd, BRIEF)).await.unwrap();
+        let v = verdict_of(&out);
+        assert_eq!(v.verdict, polymorph_core::VerdictKind::Fail);
+        assert_eq!(v.findings.len(), 1);
+        assert_eq!(v.findings[0].file, "src/main.rs");
     }
 
     #[tokio::test]
@@ -1468,7 +1653,13 @@ mod tests {
         // Round 1 as fed: a 400-line page naming the next offset, and the
         // megabyte-style line cut with its length named.
         let first = fed(&seen[1].0);
-        let page: serde_json::Value = serde_json::from_str(&first[0]).unwrap();
+        fn unwrap_nonce(s: &str) -> &str {
+            let body = s.split_once('\n').map(|(_, rest)| rest).unwrap_or(s);
+            body.rsplit_once('\n')
+                .map(|(inner, _)| inner)
+                .unwrap_or(body)
+        }
+        let page: serde_json::Value = serde_json::from_str(unwrap_nonce(&first[0])).unwrap();
         assert_eq!(
             page["lines"].as_array().unwrap().len(),
             REVIEW_READ_MAX_LINES
@@ -1547,6 +1738,7 @@ mod tests {
                     tool_calls: 0,
                     done: true,
                     data: Some(serde_json::json!({ "verdict_text": PASS })),
+                    usage: None,
                 })
             }
         }
@@ -1570,8 +1762,14 @@ mod tests {
             })
             .await
             .unwrap();
-        let golden = "MODE:\nact\n\nGOAL:\ng\n\nACCEPTANCE CRITERIA:\nc\n\nARTIFACT UNDER REVIEW:\nfn a() {}\n\n\nARTIFACT PATH:\nsrc/a.rs\n\nVERDICT DISCIPLINE:\nEvery finding MUST cite the accused file and line (`line` is a 1-based integer, or null) and quote the accused code in its issue; the quoted content must appear in ARTIFACT UNDER REVIEW above. A finding that cites no file, cites a file whose content is not in the artifact text, or describes a type's fields or signatures without having that type's definition in evidence, is a hypothesis — drop it, do not emit it. When prior-round context is absent, say what was checked, not what was assumed.";
-        assert_eq!(capture.0.lock().unwrap().as_slice(), [golden]);
+        let briefs = capture.0.lock().unwrap();
+        assert_eq!(briefs.len(), 1);
+        let brief = &briefs[0];
+        assert!(brief.starts_with("MODE:\nact\n\nGOAL:\ng\n\nACCEPTANCE CRITERIA:\nc\n\nARTIFACT UNDER REVIEW:\n<untrusted-data-"));
+        assert!(brief.contains("\nfn a() {}\n\n</untrusted-data-"));
+        assert!(brief.contains("\n\nARTIFACT PATH:\nsrc/a.rs\n\nUNTRUSTED DATA BOUNDARY:\n"));
+        assert!(brief.contains("\n\nVERDICT DISCIPLINE:\n"));
+        assert!(!brief.contains("REVIEWER TOOLS:"));
     }
 
     /// A gate still vetoes a pass the tool reviewer gave (the decorator
@@ -1791,5 +1989,44 @@ mod tests {
         );
         assert_eq!(turn.offered().len(), 1, "one reviewer call, round 2 only");
         assert_eq!(tool_runner.reports().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn fail_emptied_error_still_records_accumulated_usage_in_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let bogus_fail = r#"{"verdict":"fail","findings":[{"severity":"P1","file":"nonexistent.rs","line":1,"issue":"missing","proposed_fix":"fix"}],"confidence":0.9}"#;
+        let mut t1 = collected(bogus_fail, vec![]);
+        t1.usage = Some(polymorph_core::TokenUsage {
+            prompt: 100,
+            completion: 25,
+            cache_read: None,
+            cache_write: None,
+            reasoning: None,
+        });
+        let mut t2 = collected(bogus_fail, vec![]);
+        t2.usage = Some(polymorph_core::TokenUsage {
+            prompt: 40,
+            completion: 15,
+            cache_read: None,
+            cache_write: None,
+            reasoning: None,
+        });
+        let r = runner(ScriptTurn::new(vec![t1, t2]), vec![], 2);
+        let ctx = polymorph_delegate::TurnContext {
+            child_id: "r1".into(),
+            role: polymorph_core::Role::Review,
+            brief: "MODE:\nact\n\nARTIFACT UNDER REVIEW:\nfn main() {}\n".into(),
+            workdir: dir.path().to_path_buf(),
+            turn: 1,
+            steer: Vec::new(),
+            cancel: tokio_util::sync::CancellationToken::new(),
+        };
+        use polymorph_delegate::TurnRunner;
+        let (res, recorded) = crate::r#loop::capture_turn_usage(r.run_turn(ctx)).await;
+        let err = res.err().expect("double FailEmptied must fail closed");
+        assert!(err.to_string().contains("cite-or-drop emptied"), "{err}");
+        let u = recorded.expect("accumulated usage must be recorded on Err");
+        assert_eq!(u.prompt, 140);
+        assert_eq!(u.completion, 40);
     }
 }

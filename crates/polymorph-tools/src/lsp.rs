@@ -14,6 +14,15 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 /// timeout, never hang a loop on a sick server (fail-soft).
 const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Maximum allowed LSP/DAP JSON-RPC payload size (16 MiB).
+pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum number of header lines permitted per frame.
+pub const MAX_HEADER_LINES: usize = 64;
+/// Maximum byte length permitted for a single header line (including CRLF).
+pub const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
+/// Maximum number of items answered for a `workspace/configuration` request.
+pub const MAX_CONFIG_ITEMS: usize = 256;
+
 /// Push-listen budget after an empty pull: rust-analyzer publishes asynchronously (empty push
 /// first, items right after), taplo ONLY pushes. Clean files usually settle on the first matching
 /// push + a 500ms grace linger; silent servers cost the budget.
@@ -84,36 +93,84 @@ pub fn encode_message(body: &serde_json::Value) -> Vec<u8> {
     frame
 }
 
-/// Read one LSP frame: headers until the blank line, strict
-/// `Content-Length`, then exactly that many body bytes as JSON.
-/// Anything else bails naming the condition (never a silent stall).
+/// Read one bounded header line (up to `max_bytes` bytes including terminator).
+/// Returns `Ok(None)` on clean EOF before any byte is read.
+async fn read_bounded_header_line<R>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> anyhow::Result<Option<String>>
+where
+    R: AsyncBufReadExt + Unpin,
+{
+    let mut buf = Vec::new();
+    loop {
+        let available = reader.fill_buf().await.context("lsp read header")?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        let nl_pos = available.iter().position(|&b| b == b'\n');
+        let take = nl_pos.map_or(available.len(), |idx| idx + 1);
+        if buf.len().saturating_add(take) > max_bytes {
+            anyhow::bail!("lsp header line exceeds {max_bytes} bytes");
+        }
+        buf.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        if nl_pos.is_some() {
+            break;
+        }
+    }
+    let line = std::str::from_utf8(&buf).context("lsp header line is not valid UTF-8")?;
+    Ok(Some(line.to_string()))
+}
+
+/// Read one LSP frame: bounded headers until the blank line, case-insensitive
+/// `Content-Length` checked against [`MAX_FRAME_BYTES`] before allocation, then
+/// exactly that many body bytes as JSON.
 pub async fn read_message<R>(reader: &mut R) -> anyhow::Result<serde_json::Value>
 where
     R: AsyncBufReadExt + Unpin,
 {
     let mut content_length: Option<usize> = None;
+    let mut header_lines: usize = 0;
     loop {
-        let mut line = String::new();
-        let n = reader
-            .read_line(&mut line)
-            .await
-            .context("lsp read header")?;
-        if n == 0 {
+        let Some(raw_line) = read_bounded_header_line(reader, MAX_HEADER_LINE_BYTES).await? else {
             anyhow::bail!("lsp eof waiting for header");
-        }
-        let line = line.trim();
+        };
+        let line = raw_line.trim();
         if line.is_empty() {
             break;
         }
-        if let Some(rest) = line.strip_prefix("Content-Length:") {
-            let len: usize = rest
-                .trim()
-                .parse()
-                .with_context(|| format!("lsp bad Content-Length {rest:?}"))?;
-            content_length = Some(len);
+        header_lines += 1;
+        if header_lines > MAX_HEADER_LINES {
+            anyhow::bail!("lsp header count exceeds {MAX_HEADER_LINES} lines");
+        }
+        if let Some((name, rest)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                let len: usize = rest
+                    .trim()
+                    .parse()
+                    .with_context(|| format!("lsp bad Content-Length {rest:?}"))?;
+                if len > MAX_FRAME_BYTES {
+                    anyhow::bail!(
+                        "lsp Content-Length {len} exceeds maximum frame size {MAX_FRAME_BYTES}"
+                    );
+                }
+                if let Some(prev) = content_length {
+                    if prev != len {
+                        anyhow::bail!("lsp conflicting Content-Length headers ({prev} vs {len})");
+                    }
+                }
+                content_length = Some(len);
+            }
         }
     }
     let len = content_length.context("lsp frame without Content-Length")?;
+    if len > MAX_FRAME_BYTES {
+        anyhow::bail!("lsp Content-Length {len} exceeds maximum frame size {MAX_FRAME_BYTES}");
+    }
     let mut body = vec![0u8; len];
     reader
         .read_exact(&mut body)
@@ -684,15 +741,9 @@ pub struct LspSpec {
 impl LspSpec {
     fn command(&self) -> tokio::process::Command {
         let mut c = tokio::process::Command::new(&self.cmd);
+        polymorph_core::env_scrub::apply_default_tokio(&mut c);
         c.args(&self.args);
-        // A dropped client must not strand a server: kill on drop covers
-        // hung processes (the `exec.rs` precedent; well-behaved servers
-        // like rust-analyzer also exit on pipe close).
         c.kill_on_drop(true);
-        // Unix: lead a fresh process group so `exec::kill_tree_sync` (Drop, shutdown) reaps
-        // wrapper-launched grandchildren too.
-        #[cfg(unix)]
-        c.process_group(0);
         c
     }
 }
@@ -702,6 +753,7 @@ impl LspSpec {
 #[derive(Debug)]
 pub struct LspClient {
     child: tokio::process::Child,
+    tree_guard: polymorph_core::proc_tree::ProcessTreeGuard,
     stdin: tokio::process::ChildStdin,
     stdout: tokio::io::BufReader<tokio::process::ChildStdout>,
     next_id: u64,
@@ -712,20 +764,20 @@ pub struct LspClient {
 }
 
 impl LspClient {
-    /// Spawn the server child (piped stdio; stderr nulled so a chatty
-    /// server can never pollute the terminal or the ledger).
+    /// Spawn the server child (scrubbed env, process tree guard, piped stdio;
+    /// stderr nulled so a chatty server can never pollute the terminal or ledger).
     pub async fn spawn(spec: &LspSpec) -> anyhow::Result<Self> {
-        let mut child = spec
-            .command()
-            .stdin(std::process::Stdio::piped())
+        let mut cmd = spec.command();
+        cmd.stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
+            .stderr(std::process::Stdio::null());
+        let (mut child, tree_guard) = polymorph_core::proc_tree::spawn_tokio_in_tree(&mut cmd)
             .with_context(|| format!("lsp spawn {} {:?}", spec.cmd, spec.args))?;
         let stdin = child.stdin.take().context("lsp stdin not piped")?;
         let stdout = child.stdout.take().context("lsp stdout not piped")?;
         Ok(Self {
             child,
+            tree_guard,
             stdin,
             stdout: tokio::io::BufReader::new(stdout),
             next_id: 0,
@@ -820,11 +872,22 @@ impl LspClient {
             .and_then(serde_json::Value::as_array)
             .map(Vec::len)
             .unwrap_or(1);
-        let response = encode_message(&serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": vec![serde_json::Value::Null; count],
-        }));
+        let response = if count > MAX_CONFIG_ITEMS {
+            encode_message(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": -32602,
+                    "message": format!("workspace/configuration items count {count} exceeds limit {MAX_CONFIG_ITEMS}"),
+                },
+            }))
+        } else {
+            encode_message(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": vec![serde_json::Value::Null; count],
+            }))
+        };
         let _ = self.stdin.write_all(&response).await;
     }
 
@@ -993,25 +1056,17 @@ impl LspClient {
     pub async fn shutdown(mut self) -> anyhow::Result<()> {
         let _ = self.request("shutdown", serde_json::Value::Null).await;
         let _ = self.notify("exit", serde_json::Value::Null).await;
-        if let Some(pid) = self.child.id() {
-            let _ = tokio::task::spawn_blocking(move || crate::exec::kill_tree_sync(pid)).await;
-        }
+        let _ = self.tree_guard.kill_tree();
         let _ = self.child.kill().await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), self.child.wait()).await;
+        self.tree_guard.disarm();
         Ok(())
     }
 }
 
 impl Drop for LspClient {
-    /// Kill the server's whole process tree, not just the direct child:
-    /// `kill_on_drop` alone leaves wrapper-launched servers (`python jdtls`
-    /// starts Java with `subprocess.run`) alive and holding our stdout pipe,
-    /// which kept `polymorph review drive` from exiting after its verdict.
-    /// Runs before the fields drop, so the wrapper is still there to anchor
-    /// the tree.
     fn drop(&mut self) {
-        if let Some(pid) = self.child.id() {
-            crate::exec::kill_tree_sync(pid);
-        }
+        let _ = self.tree_guard.kill_tree();
     }
 }
 
@@ -1273,5 +1328,61 @@ mod tests {
         }
         assert_eq!(super::language_of("a.zzz"), None);
         assert_eq!(super::language_of("a.xyz"), None);
+    }
+
+    #[tokio::test]
+    async fn lsp_rejects_oversized_content_length_and_header_flood_without_oom() {
+        // Oversized Content-Length (lowercase header name) must fail BEFORE allocation.
+        let (mut w, r) = tokio::io::duplex(4096);
+        w.write_all(b"content-length: 999999999999\r\n\r\n")
+            .await
+            .unwrap();
+        drop(w);
+        let mut r = tokio::io::BufReader::new(r);
+        let err = read_message(&mut r).await.unwrap_err().to_string();
+        assert!(err.contains("exceeds maximum frame size"), "{err}");
+
+        // Valid lowercase Content-Length still parses cleanly.
+        let body = serde_json::json!({"ok": true});
+        let text = body.to_string();
+        let (mut w, r) = tokio::io::duplex(1024);
+        let frame = format!("content-length: {}\r\n\r\n{text}", text.len());
+        w.write_all(frame.as_bytes()).await.unwrap();
+        drop(w);
+        let mut r = tokio::io::BufReader::new(r);
+        assert_eq!(read_message(&mut r).await.unwrap(), body);
+
+        // Header-count flood rejected cleanly.
+        let (mut w, r) = tokio::io::duplex(64 * 1024);
+        let mut flood = String::new();
+        for i in 0..=MAX_HEADER_LINES {
+            flood.push_str(&format!("X-Flood-{i}: value\r\n"));
+        }
+        flood.push_str("\r\n{}");
+        w.write_all(flood.as_bytes()).await.unwrap();
+        drop(w);
+        let mut r = tokio::io::BufReader::new(r);
+        let err = read_message(&mut r).await.unwrap_err().to_string();
+        assert!(err.contains("header count exceeds"), "{err}");
+
+        // Single oversized header line rejected before unbounded growth.
+        let (mut w, r) = tokio::io::duplex(64 * 1024);
+        let huge_line = format!("X-Huge: {}\r\n\r\n", "a".repeat(MAX_HEADER_LINE_BYTES + 64));
+        tokio::spawn(async move {
+            let _ = w.write_all(huge_line.as_bytes()).await;
+        });
+        let mut r = tokio::io::BufReader::new(r);
+        let err = read_message(&mut r).await.unwrap_err().to_string();
+        assert!(err.contains("header line exceeds"), "{err}");
+
+        // Conflicting duplicate Content-Length headers rejected.
+        let (mut w, r) = tokio::io::duplex(1024);
+        w.write_all(b"Content-Length: 2\r\ncontent-length: 4\r\n\r\n{}")
+            .await
+            .unwrap();
+        drop(w);
+        let mut r = tokio::io::BufReader::new(r);
+        let err = read_message(&mut r).await.unwrap_err().to_string();
+        assert!(err.contains("conflicting Content-Length"), "{err}");
     }
 }

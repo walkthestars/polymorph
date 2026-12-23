@@ -171,54 +171,90 @@ async fn run_captured(
     if let Some(dir) = cwd {
         command.current_dir(dir);
     }
-    let mut child = command.spawn()?;
-    // `kill_on_drop(true)` is configured on the command (see
-    // `platform_command`): if our wait future is ever dropped
-    // (timeout/cancel paths), the direct child is killed. Grandchildren need
-    // `kill_tree_pid` — see its docs.
-    let pid = child.id();
+    let (mut child, tree_guard) = polymorph_core::proc_tree::spawn_tokio_in_tree(&mut command)?;
     let out_pipe = child.stdout.take();
     let err_pipe = child.stderr.take();
 
-    // Owns the child (dropping the future kills it), reads both pipes to
-    // EOF concurrently and waits — what `wait_with_output` did, but into
-    // the bounded captures instead of unbounded buffers.
+    #[cfg(unix)]
+    let child_pid = child.id();
+
     let wait = async move {
-        let (out, err, status) =
-            tokio::join!(pump(out_pipe, stdout), pump(err_pipe, stderr), child.wait());
+        #[cfg(unix)]
+        let (out, err, status) = {
+            let exit_wait = async {
+                if let Some(pid) = child_pid {
+                    wait_unix_exit_nowait(pid).await?;
+                }
+                // Reap descendants while the direct child zombie still pins PGID.
+                let _ = tree_guard.kill_tree();
+                let st = child.wait().await;
+                tree_guard.disarm();
+                st
+            };
+            tokio::join!(pump(out_pipe, stdout), pump(err_pipe, stderr), exit_wait)
+        };
+        #[cfg(not(unix))]
+        let (out, err, status) = {
+            let exit_wait = async {
+                let st = child.wait().await;
+                // Windows Job Object handles are immune to PID reuse.
+                let _ = tree_guard.kill_tree();
+                tree_guard.disarm();
+                st
+            };
+            tokio::join!(pump(out_pipe, stdout), pump(err_pipe, stderr), exit_wait)
+        };
         out?;
         err?;
         status
     };
     tokio::pin!(wait);
-    // Unix: if THIS future is dropped mid-wait (an outer select!/timeout),
-    // `kill_on_drop` alone strands the group. Declared after `wait` so it
-    // drops first, while the leader is still unreaped. Disarmed on success.
-    #[cfg(unix)]
-    let mut group_guard = GroupKillGuard(pid);
     let status = tokio::select! {
-           _ = cancel.cancelled() => {
-               kill_tree_pid(pid).await;
-               return Err(ExecError::Interrupted);
-           }
-           out = tokio::time::timeout(timeout, &mut wait) => {
-               match out {
-                   Ok(Ok(s)) => s,
-                   Ok(Err(e)) => return Err(ExecError::Spawn(e)),
-                   Err(_) => {
-    // Tree first, then `wait` is dropped → kill_on_drop
-    // finishes the direct child.
-                       kill_tree_pid(pid).await;
-                       return Err(ExecError::TimedOut(timeout));
-                   }
-               }
-           }
-       };
-    #[cfg(unix)]
-    {
-        group_guard.0 = None;
-    }
+        _ = cancel.cancelled() => {
+            return Err(ExecError::Interrupted);
+        }
+        out = tokio::time::timeout(timeout, &mut wait) => {
+            match out {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => return Err(ExecError::Spawn(e)),
+                Err(_) => return Err(ExecError::TimedOut(timeout)),
+            }
+        }
+    };
     Ok(status.code().unwrap_or(-1))
+}
+
+#[cfg(unix)]
+async fn wait_unix_exit_nowait(pid: u32) -> std::io::Result<()> {
+    let mut poll = Duration::from_millis(1);
+    let max_poll = Duration::from_millis(10);
+    loop {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+            )
+        };
+        if rc == 0 {
+            let si_pid = unsafe { info.si_pid() };
+            if si_pid != 0 {
+                return Ok(());
+            }
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ECHILD) {
+                return Ok(());
+            }
+            if err.raw_os_error() != Some(libc::EINTR) {
+                return Err(err);
+            }
+        }
+        tokio::time::sleep(poll).await;
+        poll = (poll * 2).min(max_poll);
+    }
 }
 
 /// Copy one child pipe into its capture until EOF.
@@ -240,26 +276,10 @@ async fn pump<R: tokio::io::AsyncRead + Unpin>(
     }
 }
 
-/// Reap the process TREE rooted at `pid`, best-effort.
-///
-/// Windows: `taskkill /T /F` kills the whole tree (shell + grandchildren).
-/// The direct child additionally dies via `kill_on_drop` when the wait
-/// future drops, so a taskkill failure is non-fatal here.
-///
-/// Unix: the child leads its own process group (`process_group(0)` in
-/// `platform_command`), so the group kill in [`kill_tree_sync`] reaches
-/// shell-spawned grandchildren (e.g. `sleep` behind `sh -c`) that
-/// `kill_on_drop` would miss.
-async fn kill_tree_pid(pid: Option<u32>) {
-    if let Some(id) = pid {
-        let _ = tokio::task::spawn_blocking(move || kill_tree_sync(id)).await;
-    }
-}
-
-/// Synchronous tree kill for `Drop` paths (see [`kill_tree_pid`]).
+/// Synchronous tree kill for `Drop` paths.
 ///
 /// Windows: `taskkill /T /F`. Needed wherever a wrapper spawns the real
-/// process as a child that inherits our pipes (e.g. `python jdtls` runs Java
+/// process as a child that inherits the pipes (e.g. `python jdtls` runs Java
 /// via `subprocess.run`): `kill_on_drop` kills only the wrapper, the
 /// grandchild keeps the pipe open, and Tokio's blocking pipe reader, and with
 /// it runtime shutdown, waits forever.
@@ -269,8 +289,8 @@ async fn kill_tree_pid(pid: Option<u32>) {
 /// `platform_command`, `LspSpec::command`); otherwise there is no such group
 /// and the call is a harmless `ESRCH`. Errors (`ESRCH` once the group is
 /// gone, so double kills are fine) are ignored. `pid` 0/1 and values that
-/// overflow `pid_t` are refused: `kill(0,..)` would signal OUR group and
-/// `kill(-1,..)` every process we may signal.
+/// overflow `pid_t` are refused: `kill(0,..)` would signal the caller's group and
+/// `kill(-1,..)` every process it may signal.
 pub fn kill_tree_sync(pid: u32) {
     #[cfg(windows)]
     {
@@ -293,20 +313,6 @@ pub fn kill_tree_sync(pid: u32) {
     #[cfg(not(any(windows, unix)))]
     {
         let _ = pid;
-    }
-}
-
-/// Group-kills on drop unless disarmed (`.0 = None`): the Unix backstop for
-/// a `run_bash_with_env` future dropped mid-wait (see [`kill_tree_sync`]).
-#[cfg(unix)]
-struct GroupKillGuard(Option<u32>);
-
-#[cfg(unix)]
-impl Drop for GroupKillGuard {
-    fn drop(&mut self) {
-        if let Some(pid) = self.0.take() {
-            kill_tree_sync(pid);
-        }
     }
 }
 
@@ -363,18 +369,13 @@ pub fn normalize_windows_cmd(cmd: &str) -> String {
 }
 
 fn platform_command(cmd: &str) -> tokio::process::Command {
-    // Kill_on_drop: dropping the wait future (timeout/cancel) kills the direct child. Tree reaping
-    // for grandchildren is `kill_tree_pid`; on Unix that needs the child to lead its own process
-    // group. Stdio MUST be piped here: the default is inherit, under which wait_with_output returns
-    // empty buffers.
     use std::process::Stdio;
     let mut c = shell_command(cmd);
+    polymorph_core::env_scrub::apply_default_tokio(&mut c);
     c.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     c.kill_on_drop(true);
-    #[cfg(unix)]
-    c.process_group(0);
     c
 }
 
@@ -523,7 +524,7 @@ mod tests {
     }
 
     /// Spawns a backgrounded `sleep 30` grandchild behind `sh -c` (it also
-    /// inherits, and holds open, our stdout pipe) and records its pid.
+    /// inherits, and holds open, the stdout pipe) and records its pid.
     #[cfg(unix)]
     fn grandchild_cmd(pid_file: &std::path::Path) -> String {
         format!("sleep 30 & echo $! > '{}'; wait", pid_file.display())

@@ -9,3 +9,8 @@ description = "Headless drive protocol (intents, events, driver contract) for Po
 
 [dependencies]
 anyhow.workspace = true
+serde.workspace = true
+polymorph-core = { version = "1.2.0", path = "../polymorph-core" }
+
+[dev-dependencies]
+serde_json.workspace = true

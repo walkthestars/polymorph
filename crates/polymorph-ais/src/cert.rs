@@ -17,16 +17,21 @@
 //! verdict on a query the re-checker can read*. That is the smallest trusted
 //! base available without a proof-producing backend; see `docs/PROOF.md`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::ir::Program;
-use crate::types::{Annotation, Obligation, ObligationStatus, Property, AIS_VERSION};
+use crate::types::{
+    Annotation, Obligation, ObligationStatus, Property, AIS_V2_VERSION, AIS_VERSION,
+};
 
-/// Certificate format tag.
+/// Certificate format tag for v1 certificates.
 pub const CERT_FORMAT: &str = "ais-cert-v1";
+
+/// Certificate format tag for v2 certificates.
+pub const CERT_V2_FORMAT: &str = "ais-cert-v2";
 
 /// `sha256:` of arbitrary bytes.
 pub fn sha256_bytes(bytes: &[u8]) -> String {
@@ -38,6 +43,53 @@ pub fn sha256_bytes(bytes: &[u8]) -> String {
 /// `sha256:` of a string's UTF-8 bytes.
 pub fn sha256_tag(text: &str) -> String {
     sha256_bytes(text.as_bytes())
+}
+
+/// Length-prefixed multi-file digest immune to boundary collisions:
+/// `sha256(for (p, b) in sorted files: u64_be(p.len()) || p || u64_be(b.len()) || b)`.
+pub fn source_digest_multi(files: &[(String, Vec<u8>)]) -> String {
+    let mut sorted: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_slice()))
+        .collect();
+    sorted.sort_by(|a, b| a.0.cmp(b.0));
+    let mut h = Sha256::new();
+    for (path, bytes) in sorted {
+        let p_bytes = path.as_bytes();
+        h.update((p_bytes.len() as u64).to_be_bytes());
+        h.update(p_bytes);
+        h.update((bytes.len() as u64).to_be_bytes());
+        h.update(bytes);
+    }
+    format!("sha256:{}", hex(&h.finalize()))
+}
+
+fn canonicalize_json(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let sorted: BTreeMap<String, serde_json::Value> = map
+                .into_iter()
+                .map(|(k, v)| (k, canonicalize_json(v)))
+                .collect();
+            let mut out = serde_json::Map::new();
+            for (k, v) in sorted {
+                out.insert(k, v);
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(arr) => {
+            serde_json::Value::Array(arr.into_iter().map(canonicalize_json).collect())
+        }
+        other => other,
+    }
+}
+
+/// Serialize `value` as compact canonical JSON with recursively sorted object keys.
+///
+/// Works deterministically even when `serde_json`'s `preserve_order` feature is enabled.
+pub fn canonical_sorted_json<T: Serialize>(value: &T) -> Result<String, String> {
+    let val = serde_json::to_value(value).map_err(|e| e.to_string())?;
+    serde_json::to_string(&canonicalize_json(val)).map_err(|e| e.to_string())
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -497,32 +549,27 @@ pub fn recheck_sources(
     }
 
     let payload = cert.payload();
+    let mut bijection_ok = false;
+    let mut obligation_map: Option<BTreeMap<&str, &CertObligation>> = None;
     match &payload {
         Err(e) => push("payload", false, e.clone()),
-        Ok(queries) => {
-            let mut digest_matches = true;
-            let mut missing = Vec::new();
-            for q in queries {
-                let entry = cert.body.obligations.iter().find(|o| o.id == q.id);
-                match entry {
-                    None => missing.push(format!("{} has no obligation entry", q.id)),
-                    Some(o) if o.smt_sha256 != sha256_tag(&q.smt) => {
-                        digest_matches = false;
-                        missing.push(format!("{} query digest mismatch", q.id));
-                    }
-                    Some(_) => {}
-                }
+        Ok(queries) => match check_payload_bijection(&cert.body.obligations, queries) {
+            Ok(map) => {
+                bijection_ok = true;
+                obligation_map = Some(map);
+                push(
+                    "payload",
+                    true,
+                    format!(
+                        "{} queries decode with exact 1:1 bijection and match their digests",
+                        queries.len()
+                    ),
+                );
             }
-            push(
-                "payload",
-                digest_matches && missing.is_empty(),
-                if digest_matches && missing.is_empty() {
-                    format!("{} queries decode and match their digests", queries.len())
-                } else {
-                    missing.join("; ")
-                },
-            );
-        }
+            Err(errors) => {
+                push("payload", false, errors.join("; "));
+            }
+        },
     }
 
     // Re-derive the obligations from the source the certificate is bound
@@ -608,34 +655,52 @@ pub fn recheck_sources(
         }
     }
 
-    // Replay: only discharged obligations must be `unsat`.
+    // Replay: require exact 1:1 bijection and every obligation discharged `unsat`.
     if let Ok(queries) = &payload {
-        let mut replayed = 0u32;
-        let mut bad = Vec::new();
-        for q in queries {
-            let Some(entry) = cert.body.obligations.iter().find(|o| o.id == q.id) else {
-                continue;
-            };
-            if entry.status != ObligationStatus::Discharged {
-                continue;
+        if !bijection_ok {
+            push(
+                "replay",
+                false,
+                "replay refused: payload and body.obligations do not form a 1:1 bijection"
+                    .to_string(),
+            );
+        } else {
+            let map = obligation_map.as_ref().expect("set when bijection_ok");
+            let mut replayed = 0usize;
+            let mut bad = Vec::new();
+            for q in queries {
+                let Some(entry) = map.get(q.id.as_str()) else {
+                    bad.push(format!("{} has no obligation entry", q.id));
+                    continue;
+                };
+                if entry.status != ObligationStatus::Discharged {
+                    continue;
+                }
+                replayed += 1;
+                let outcome = crate::solver::run_verbatim(checker, &q.smt);
+                match outcome {
+                    Some(run) if run.sat == crate::solver::Sat::Unsat => {}
+                    Some(run) => bad.push(format!("{} → {:?}", q.id, run.sat)),
+                    None => bad.push(format!("{} → no verdict on replay", q.id)),
+                }
             }
-            replayed += 1;
-            let outcome = crate::solver::run_verbatim(checker, &q.smt);
-            match outcome {
-                Some(run) if run.sat == crate::solver::Sat::Unsat => {}
-                Some(run) => bad.push(format!("{} → {:?}", q.id, run.sat)),
-                None => bad.push(format!("{} → no verdict on replay", q.id)),
+            let count_ok = replayed == cert.body.obligations.len();
+            if !count_ok {
+                bad.push(format!(
+                    "replayed {replayed} obligation(s), expected {}",
+                    cert.body.obligations.len()
+                ));
             }
+            push(
+                "replay",
+                bad.is_empty(),
+                if bad.is_empty() {
+                    format!("{replayed} discharged obligations replayed `unsat`")
+                } else {
+                    format!("replay disagreed: {}", bad.join(", "))
+                },
+            );
         }
-        push(
-            "replay",
-            bad.is_empty(),
-            if bad.is_empty() {
-                format!("{replayed} discharged obligations replayed `unsat`")
-            } else {
-                format!("replay disagreed: {}", bad.join(", "))
-            },
-        );
     }
 
     // A certificate over nothing is not a proof. An empty obligation
@@ -685,6 +750,46 @@ pub fn recheck_sources(
     }
 }
 
+/// Enforce exact 1:1 bijection between `obligations` and decoded `queries`:
+/// reject duplicate IDs on either side, verify matching ID sets, and check
+/// each query's SHA-256 digest against its obligation pin.
+fn check_payload_bijection<'a>(
+    obligations: &'a [CertObligation],
+    queries: &'a [PayloadQuery],
+) -> Result<BTreeMap<&'a str, &'a CertObligation>, Vec<String>> {
+    let mut errors = Vec::new();
+    let mut obligation_map: BTreeMap<&'a str, &'a CertObligation> = BTreeMap::new();
+    for o in obligations {
+        if obligation_map.insert(o.id.as_str(), o).is_some() {
+            errors.push(format!("duplicate obligation id {:?}", o.id));
+        }
+    }
+    let mut seen_payload: BTreeSet<&'a str> = BTreeSet::new();
+    for q in queries {
+        if !seen_payload.insert(q.id.as_str()) {
+            errors.push(format!("duplicate payload query id {:?}", q.id));
+            continue;
+        }
+        match obligation_map.get(q.id.as_str()) {
+            None => errors.push(format!("{} has no obligation entry", q.id)),
+            Some(o) if o.smt_sha256 != sha256_tag(&q.smt) => {
+                errors.push(format!("{} query digest mismatch", q.id));
+            }
+            Some(_) => {}
+        }
+    }
+    for o in obligations {
+        if !seen_payload.contains(o.id.as_str()) {
+            errors.push(format!("obligation {} is missing from payload", o.id));
+        }
+    }
+    if errors.is_empty() {
+        Ok(obligation_map)
+    } else {
+        Err(errors)
+    }
+}
+
 /// Differential replay: run every discharged obligation of `cert` under a
 /// *second* solver and require it to agree (`unsat`). This is extra evidence,
 /// not a trust upgrade: both solvers are trusted on queries the re-checker can
@@ -692,6 +797,13 @@ pub fn recheck_sources(
 /// the second solver) fails the row so a human looks before relying on the
 /// certificate. The row is named `differential`.
 pub fn differential(cert: &Certificate, second: &crate::solver::Checker) -> RecheckCheck {
+    if cert.body.obligations.is_empty() {
+        return RecheckCheck {
+            name: "differential".into(),
+            ok: false,
+            detail: "no discharged obligations to replay".into(),
+        };
+    }
     let queries = match cert.payload() {
         Ok(q) => q,
         Err(e) => {
@@ -702,43 +814,509 @@ pub fn differential(cert: &Certificate, second: &crate::solver::Checker) -> Rech
             }
         }
     };
-    let mut agreed = 0u32;
+    let obligation_map = match check_payload_bijection(&cert.body.obligations, &queries) {
+        Ok(m) => m,
+        Err(errors) => {
+            return RecheckCheck {
+                name: "differential".into(),
+                ok: false,
+                detail: format!(
+                    "payload/obligation bijection violated: {}",
+                    errors.join("; ")
+                ),
+            }
+        }
+    };
+    let mut agreed = 0usize;
+    let mut replayed = 0usize;
     let mut disagreed = Vec::new();
     for q in &queries {
-        let discharged = cert
-            .body
-            .obligations
-            .iter()
-            .any(|o| o.id == q.id && o.status == ObligationStatus::Discharged);
-        if !discharged {
+        let Some(entry) = obligation_map.get(q.id.as_str()) else {
+            disagreed.push(format!("{} → missing obligation entry", q.id));
+            continue;
+        };
+        if entry.status != ObligationStatus::Discharged {
             continue;
         }
+        replayed += 1;
         match crate::solver::run_verbatim(second, &q.smt) {
             Some(run) if run.sat == crate::solver::Sat::Unsat => agreed += 1,
             Some(run) => disagreed.push(format!("{} → {:?}", q.id, run.sat)),
             None => disagreed.push(format!("{} → no run", q.id)),
         }
     }
-    let total = agreed + u32::try_from(disagreed.len()).unwrap_or(u32::MAX);
-    let ok = disagreed.is_empty() && total > 0;
+    let total = cert.body.obligations.len();
+    let count_ok = replayed == total && agreed == total;
+    let ok = disagreed.is_empty() && count_ok;
     RecheckCheck {
         name: "differential".into(),
         ok,
-        detail: if total == 0 {
-            "no discharged obligations to replay".into()
-        } else if ok {
+        detail: if ok {
             format!(
                 "{agreed}/{total} discharged obligations also `unsat` under {} ({})",
                 second.version, second.binary_digest
             )
-        } else {
+        } else if !disagreed.is_empty() {
             format!(
                 "{agreed}/{total} agree under {}; disagreements: {}",
                 second.version,
                 disagreed.join(", ")
             )
+        } else {
+            format!(
+                "replayed {replayed}/{total} discharged obligations under {} (expected {total})",
+                second.version
+            )
         },
     }
+}
+
+/// Trust tier declared by a proof backend and recorded in v2 certificates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrustTier {
+    /// Unbounded deductive proof natively over the target artifact.
+    FormalDeductive,
+    /// Bounded model checking up to explicit pinned unwind bounds.
+    BoundedBmc,
+    /// Proof over a companion model rather than the target artifact itself.
+    Modelled,
+}
+
+/// How the backend established its verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeductiveMechanism {
+    SmtVerdict,
+    NativeDeductive,
+    BoundedUnwind,
+    ProofTermKernel,
+}
+
+/// Kind of verification artifact stored in a v2 certificate blob.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactKind {
+    SmtQueries,
+    RerunSpec,
+    ProofTerm,
+}
+
+/// One component binary or library pinned inside a [`ToolchainPin`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComponentPin {
+    /// Component role (for example `verus`, `rust_verify`, `libvstd`, `vstd_vir`, `z3`).
+    pub role: String,
+    /// Basename hint only (no host-specific absolute paths in certificate digests).
+    pub path_hint: String,
+    /// `sha256:` digest of the component bytes.
+    pub sha256: String,
+}
+
+/// Multi-component verifier toolchain pin for v2 certificates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolchainPin {
+    /// Backend name (`smtlib2`, `verus`, `cbmc`, ...).
+    pub name: String,
+    /// Exact version string reported by the tool.
+    pub version: String,
+    /// `sha256:` digest of the primary executable.
+    pub primary_binary_digest: String,
+    /// Component pins sorted by role for canonical JSON.
+    pub components: Vec<ComponentPin>,
+    /// Optional toolchain identifier (for example `1.99.1-x86_64-pc-windows-msvc`).
+    pub toolchain_id: Option<String>,
+    /// Command template used to invoke the backend.
+    pub command: Vec<String>,
+}
+
+impl ToolchainPin {
+    /// Return a copy with `components` sorted canonically by `(role, path_hint, sha256)`.
+    pub fn normalized(mut self) -> Self {
+        self.components.sort_by(|a, b| {
+            a.role
+                .cmp(&b.role)
+                .then_with(|| a.path_hint.cmp(&b.path_hint))
+                .then_with(|| a.sha256.cmp(&b.sha256))
+        });
+        self
+    }
+}
+
+/// Soundness guard flags recorded inside a v2 certificate body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CertificateGuards {
+    /// True only when the vacuity probe ran and failed as expected.
+    pub vacuity_checked: bool,
+    /// True only when invariant/assertion consistency checks passed.
+    pub consistency_checked: bool,
+    /// Bounded model checking unwinding-assertion gate status (`None` for unbounded backends).
+    pub unwinding_assertions_discharged: Option<bool>,
+}
+
+/// One obligation entry inside a v2 certificate body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CertV2Obligation {
+    /// Stable obligation identifier.
+    pub id: String,
+    /// Source target (function, loop, or assertion path).
+    pub target: String,
+    /// Obligation kind.
+    pub kind: String,
+    /// Verification status.
+    pub status: ObligationStatus,
+    /// `sha256:` digest of the obligation artifact.
+    pub artifact_sha256: String,
+}
+
+/// Replay instructions recorded inside a v2 certificate body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecheckV2Recipe {
+    /// Command to run to re-verify the certificate.
+    pub command: String,
+    /// Expected verdict string (`proved`).
+    pub expected: String,
+}
+
+/// Digest-covered body of an `ais-cert-v2` certificate (zero timestamps).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CertificateV2Body {
+    /// Format tag (`ais-cert-v2`).
+    pub format: String,
+    /// Primitive version (`ais-2.0`).
+    pub ais_version: String,
+    /// Honest trust tier of this proof.
+    pub trust_tier: TrustTier,
+    /// Deduction/checking mechanism used.
+    pub mechanism: DeductiveMechanism,
+    /// Target language (`ais-core`, `rust`, `c`, ...).
+    pub language: String,
+    /// Normalized property.
+    pub property: Property,
+    /// Entry point symbol.
+    pub entry: String,
+    /// Determinism seed.
+    pub seed: u64,
+    /// Per-invocation timeout in seconds.
+    pub solver_timeout_s: u64,
+    /// Length-prefixed multi-file `source_digest`.
+    pub source_digest: String,
+    /// Per-file pins.
+    pub source_files: Vec<SourcePin>,
+    /// Applied annotations.
+    pub annotations: Vec<Annotation>,
+    /// Pinned toolchain (components sorted by role).
+    pub toolchain: ToolchainPin,
+    /// Explicit soundness guard outcomes.
+    pub guards: CertificateGuards,
+    /// Discharged/recorded obligations.
+    pub obligations: Vec<CertV2Obligation>,
+    /// `sha256:` digest of the verifier transcript.
+    pub transcript_digest: String,
+    /// Replay instructions.
+    pub recheck: RecheckV2Recipe,
+}
+
+/// Full `ais-cert-v2` certificate envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CertificateV2 {
+    /// Format tag (`ais-cert-v2`).
+    pub format: String,
+    /// Digest-covered body.
+    pub body: CertificateV2Body,
+    /// `sha256:` of canonical sorted-key JSON encoding of `body`.
+    pub digest: String,
+    /// Kind of payload stored in `blob`.
+    pub artifact_kind: ArtifactKind,
+    /// Base64-encoded artifact payload bytes.
+    pub blob: String,
+    /// `sha256:` digest of decoded `blob` bytes.
+    pub blob_digest: String,
+}
+
+impl CertificateV2 {
+    /// Assemble a v2 certificate with canonical toolchain ordering and sorted-key body digest.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build(
+        trust_tier: TrustTier,
+        mechanism: DeductiveMechanism,
+        language: String,
+        property: Property,
+        entry: String,
+        seed: u64,
+        solver_timeout_s: u64,
+        source_digest: String,
+        source_files: Vec<SourcePin>,
+        annotations: Vec<Annotation>,
+        toolchain: ToolchainPin,
+        guards: CertificateGuards,
+        obligations: Vec<CertV2Obligation>,
+        transcript: &str,
+        recheck_command: &str,
+        artifact_kind: ArtifactKind,
+        payload_bytes: &[u8],
+    ) -> Result<Self, String> {
+        let body = CertificateV2Body {
+            format: CERT_V2_FORMAT.to_string(),
+            ais_version: AIS_V2_VERSION.to_string(),
+            trust_tier,
+            mechanism,
+            language,
+            property,
+            entry,
+            seed,
+            solver_timeout_s,
+            source_digest,
+            source_files,
+            annotations,
+            toolchain: toolchain.normalized(),
+            guards,
+            obligations,
+            transcript_digest: sha256_tag(transcript),
+            recheck: RecheckV2Recipe {
+                command: recheck_command.to_string(),
+                expected: "proved".to_string(),
+            },
+        };
+        let canonical = canonical_sorted_json(&body)?;
+        let digest = sha256_tag(&canonical);
+        let blob = b64_encode(payload_bytes);
+        let blob_digest = sha256_bytes(payload_bytes);
+        Ok(Self {
+            format: CERT_V2_FORMAT.to_string(),
+            body,
+            digest,
+            artifact_kind,
+            blob,
+            blob_digest,
+        })
+    }
+
+    /// Canonical sorted-key JSON representation of `body`.
+    pub fn canonical_body(&self) -> Result<String, String> {
+        canonical_sorted_json(&self.body)
+    }
+
+    /// Verify that `self.digest` matches the canonical sorted-key JSON of `body`.
+    pub fn digest_ok(&self) -> bool {
+        self.format == CERT_V2_FORMAT
+            && self.body.format == CERT_V2_FORMAT
+            && self
+                .canonical_body()
+                .map(|c| sha256_tag(&c) == self.digest)
+                .unwrap_or(false)
+    }
+
+    /// Decode `blob` and verify it against `blob_digest`.
+    pub fn decoded_blob(&self) -> Result<Vec<u8>, String> {
+        let bytes = b64_decode(&self.blob).ok_or_else(|| "blob is not valid base64".to_string())?;
+        if sha256_bytes(&bytes) != self.blob_digest {
+            return Err("blob digest does not match the decoded payload".into());
+        }
+        Ok(bytes)
+    }
+}
+
+/// Versioned certificate wrapper supporting both v1 and v2 formats.
+///
+/// Deserialization dispatches explicitly on the top-level `"format"` field
+/// (`"ais-cert-v1"` to the v1 variant, `"ais-cert-v2"` to the v2 variant) so
+/// malformed certificates return exact per-variant field errors instead of
+/// ambiguous untagged errors.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum CertificateDoc {
+    V1(Certificate),
+    V2(CertificateV2),
+}
+
+impl CertificateDoc {
+    /// Format tag (`ais-cert-v1` or `ais-cert-v2`).
+    pub fn format(&self) -> &str {
+        match self {
+            CertificateDoc::V1(c) => &c.format,
+            CertificateDoc::V2(c) => &c.format,
+        }
+    }
+
+    /// Body digest string.
+    pub fn digest(&self) -> &str {
+        match self {
+            CertificateDoc::V1(c) => &c.digest,
+            CertificateDoc::V2(c) => &c.digest,
+        }
+    }
+
+    /// Recompute and compare the certificate body digest.
+    pub fn digest_ok(&self) -> bool {
+        match self {
+            CertificateDoc::V1(c) => c.digest_ok(),
+            CertificateDoc::V2(c) => c.digest_ok(),
+        }
+    }
+
+    /// Trust tier claimed by this certificate.
+    pub fn trust_tier(&self) -> TrustTier {
+        match self {
+            CertificateDoc::V1(_) => TrustTier::FormalDeductive,
+            CertificateDoc::V2(c) => c.body.trust_tier,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for CertificateDoc {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let format = value
+            .get("format")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| serde::de::Error::missing_field("format"))?;
+        match format {
+            CERT_FORMAT => serde_json::from_value(value)
+                .map(CertificateDoc::V1)
+                .map_err(serde::de::Error::custom),
+            CERT_V2_FORMAT => serde_json::from_value(value)
+                .map(CertificateDoc::V2)
+                .map_err(serde::de::Error::custom),
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &[CERT_FORMAT, CERT_V2_FORMAT],
+            )),
+        }
+    }
+}
+
+/// Options controlling toolchain-pin verification during v2 re-check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RecheckOptions {
+    /// Permit matching version family (`major.minor`) instead of byte-exact
+    /// binary digests on v2 certificates. Only allowed when paired with
+    /// `differential == true` or [`DeductiveMechanism::ProofTermKernel`].
+    #[serde(default)]
+    pub allow_version_family: bool,
+    /// True when the re-check also executes differential replay under a second
+    /// independent verifier.
+    #[serde(default)]
+    pub differential: bool,
+}
+
+/// Parse the `(major, minor)` version family from the first dotted version
+/// token (`X.Y` / `X.Y.Z` with optional leading `v`/`V` and optional
+/// `-pre`/`+build` suffix). Date tokens such as `2026-04-15` are ignored.
+pub fn version_family(version: &str) -> Option<(u64, u64)> {
+    for raw in version.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | ':' | '"' | '\''
+            )
+    }) {
+        let trimmed = raw
+            .strip_prefix('v')
+            .or_else(|| raw.strip_prefix('V'))
+            .unwrap_or(raw);
+        // Strip prerelease/build metadata after `-`/`+`, but never split the
+        // major/minor pair on `-`/`+` so date prefixes like `2026-04-15` are
+        // not misparsed as version `(2026, 4)`.
+        let core = trimmed
+            .split(['-', '+'])
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('.');
+        let mut parts = core.split('.');
+        let (Some(major_s), Some(minor_s)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if major_s.is_empty()
+            || minor_s.is_empty()
+            || !major_s.bytes().all(|b| b.is_ascii_digit())
+            || !minor_s.bytes().all(|b| b.is_ascii_digit())
+        {
+            continue;
+        }
+        if !parts.all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) {
+            continue;
+        }
+        if let (Ok(maj), Ok(min)) = (major_s.parse::<u64>(), minor_s.parse::<u64>()) {
+            return Some((maj, min));
+        }
+    }
+    None
+}
+
+/// Verify a v2 [`ToolchainPin`] against the locally resolved toolchain.
+///
+/// Byte-exact binary digest, component digests, and `toolchain_id` are required
+/// by default. Version-family matching is permitted only when
+/// `opts.allow_version_family` is explicitly set **and** paired with either
+/// `opts.differential == true` or `DeductiveMechanism::ProofTermKernel`.
+pub fn verify_toolchain_pin(
+    pinned: &ToolchainPin,
+    actual: &ToolchainPin,
+    mechanism: DeductiveMechanism,
+    opts: RecheckOptions,
+) -> Result<String, String> {
+    if !opts.allow_version_family {
+        if actual.primary_binary_digest != pinned.primary_binary_digest {
+            return Err(format!(
+                "primary binary digest mismatch: actual {}, pinned {}",
+                actual.primary_binary_digest, pinned.primary_binary_digest
+            ));
+        }
+        if actual.toolchain_id != pinned.toolchain_id {
+            return Err(format!(
+                "toolchain_id mismatch: actual {:?}, pinned {:?}",
+                actual.toolchain_id, pinned.toolchain_id
+            ));
+        }
+        let norm_pinned = pinned.clone().normalized();
+        let norm_actual = actual.clone().normalized();
+        if norm_actual.components != norm_pinned.components {
+            return Err("toolchain component pin mismatch".to_string());
+        }
+        return Ok(format!(
+            "toolchain {} matched byte-exact ({})",
+            pinned.name, pinned.primary_binary_digest
+        ));
+    }
+
+    if !opts.differential && mechanism != DeductiveMechanism::ProofTermKernel {
+        return Err(
+            "allow_version_family requires differential replay or a proof_term_kernel artifact"
+                .to_string(),
+        );
+    }
+    if actual.name != pinned.name {
+        return Err(format!(
+            "toolchain name mismatch: actual {:?}, pinned {:?}",
+            actual.name, pinned.name
+        ));
+    }
+    let Some(pin_fam) = version_family(&pinned.version) else {
+        return Err(format!(
+            "cannot parse version family from pinned version {:?}",
+            pinned.version
+        ));
+    };
+    let Some(act_fam) = version_family(&actual.version) else {
+        return Err(format!(
+            "cannot parse version family from actual version {:?}",
+            actual.version
+        ));
+    };
+    if pin_fam != act_fam {
+        return Err(format!(
+            "version family mismatch: actual {}.{}, pinned {}.{}",
+            act_fam.0, act_fam.1, pin_fam.0, pin_fam.1
+        ));
+    }
+    Ok(format!(
+        "toolchain {} matched version family {}.{} (differential={} mechanism={:?})",
+        pinned.name, pin_fam.0, pin_fam.1, opts.differential, mechanism
+    ))
 }
 
 impl RecheckOutcome {
@@ -970,7 +1548,7 @@ fn rederive(cert: &Certificate, source_text: &str) -> Result<Rederived, String> 
 /// The vacuity-guard rows of a Full re-check, re-run under the pinned
 /// checker over the re-derived per-function sets. Replay alone cannot catch a
 /// forged certificate over a vacuous specification or a contradictory invariant
-/// set — under either, every obligation is `unsat` for free — so the re-check
+/// set (under either, every obligation is `unsat` trivially), so the re-check
 /// performs the same probes the driver performed before it reported a proof:
 ///
 /// * `precondition` — every function's precondition conjunction must be
@@ -1214,5 +1792,20 @@ mod tests {
         let mut tampered = cert.clone();
         tampered.blob = b64_encode(b"[]");
         assert!(tampered.payload().is_err());
+    }
+
+    #[test]
+    fn version_family_parses_dotted_versions_and_ignores_dates() {
+        assert_eq!(version_family("Z3 version 4.12.2 - 64 bit"), Some((4, 12)));
+        assert_eq!(version_family("This is cvc5 version 1.1.2"), Some((1, 1)));
+        assert_eq!(
+            version_family("2026-04-15 (verus 0.2026.1)"),
+            Some((0, 2026))
+        );
+        assert_eq!(version_family("cbmc 6.3.1"), Some((6, 3)));
+        assert_eq!(version_family("2026-04-15"), None);
+        assert_eq!(version_family("v2.10.0-rc1+build.7"), Some((2, 10)));
+        assert_eq!(version_family("1..2"), None);
+        assert_eq!(version_family("no version here"), None);
     }
 }

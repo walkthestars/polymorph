@@ -1,7 +1,7 @@
 //! Drive restore ledger: a failed in-place drive leaves the tree as it found it.
 //!
-//! `review drive` runs [`WorkdirSpec::InPlace`](polymorph_delegate::WorkdirSpec) by default, so a
-//! halted attempt used to leave partial edits that later fixers discovered and adopted. The ledger
+//! `review drive` runs [`WorkdirSpec::InPlace`](polymorph_delegate::WorkdirSpec) by default;
+//! snapshots ensure halted attempts never leave partial edits in the working tree. The ledger
 //! records, on the FIRST `write`/`edit` of each path in the drive, the file's exact original bytes
 //! (or that it did not exist), and fingerprints the drive's own writes. On a non-passing outcome
 //! [`RestoreLedger::rollback`] puts every original back (deleting files and now-empty directories
@@ -18,9 +18,9 @@
 //!   only where its drive-start original is provable:
 //! - in a git repo, a path `git status` did not list at drive start was
 //!   clean, so its original is the drive-start `HEAD` blob in the form
-//!   whose length is the file's drive-start size (the checkout form
-//!   through the work tree's filters, `git cat-file --filters`, else the
-//!   stored blob: an `autocrlf` LF file is clean too), or — for
+//!   whose length is the file's drive-start size (the stored blob, or
+//!   pure-Rust LF-to-CRLF expansion when the file is clean text under
+//!   `autocrlf`), or — for
 //!   a file the command created, absent from that `HEAD` — absence: it
 //!   is deleted only while untracked and not ignored;
 //! - outside git, only absence is provable: a file a command created
@@ -34,13 +34,23 @@
 //!   reported NOT RESTORABLE (left as the drive wrote them). Binary files are
 //!   restored byte-exactly like text (CRLF, BOM and encoding included).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use polymorph_core::env_scrub::EnvScrubPolicy;
+use polymorph_core::git_safe::{git_std_command, run_git_std};
+use polymorph_core::proc_tree::{run_std_with_timeout, OutputLimit, TreeOutput};
+use polymorph_core::repo_lock::{ensure_private_dir, open_private_file, set_private_file_perms};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::command_changes::{ChangeKind, TreeDiff};
+
+/// Relative path under a workspace root storing persistent crash-recovery journals.
+pub const ACTIVE_ROLLBACK_REL_DIR: &str = ".polymorph/active-rollback";
 
 /// Largest single original the ledger keeps (bigger files are reported
 /// not restorable).
@@ -50,6 +60,15 @@ pub const RESTORE_MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 /// reported not restorable — memory stays bounded on runaway drives).
 pub const RESTORE_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Per-file cap for archiving rolled-back attempts under `.polymorph/attempts/`.
+pub const ATTEMPTS_MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Per-run cap for archiving rolled-back attempts under `.polymorph/attempts/`.
+pub const ATTEMPTS_MAX_RUN_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Files at or below this size include a SHA-256 content digest in [`FileStamp`].
+pub const STAMP_SHA256_MAX_BYTES: u64 = 1_048_576;
+
 /// Command-changed files per drive the ledger tracks for restore (each
 /// may cost a few `git` calls at rollback); past it they are reported
 /// not restorable.
@@ -58,6 +77,11 @@ pub const RESTORE_MAX_COMMAND_FILES: usize = 200;
 /// Archive of rolled-back attempts, under the harness dir that fixer scans
 /// never surface (`polymorph_tools::fs::HARNESS_DIR`).
 pub const ATTEMPTS_DIR: &str = "attempts";
+
+const JOURNAL_SCHEMA_VERSION: u32 = 1;
+const JOURNAL_MANIFEST_FILE: &str = "manifest.json";
+const JOURNAL_BLOBS_DIR: &str = "blobs";
+const GIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// What a non-passing in-place drive does with its edits (`--on-fail`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,33 +109,542 @@ impl OnFail {
     }
 }
 
-/// Content identity: `None` = no file. Length plus a process-stable hash
-/// (the ledger never outlives the process).
-type Fingerprint = Option<(u64, u64)>;
+/// File identity upgraded with a SHA-256 content digest for files at or below
+/// [`STAMP_SHA256_MAX_BYTES`], falling back to `(len, mtime_nanos)` for larger
+/// files so same-second same-length edits are detected accurately.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileStamp {
+    pub len: u64,
+    pub mtime_nanos: Option<u128>,
+    pub sha256: Option<String>,
+}
 
-fn fingerprint_bytes(bytes: &[u8]) -> (u64, u64) {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    bytes.hash(&mut h);
-    (bytes.len() as u64, h.finish())
+impl FileStamp {
+    /// Capture a [`FileStamp`] for the file at `path`.
+    pub fn of_path(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let len = meta.len();
+        let mtime_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos());
+        let sha256 = if len <= STAMP_SHA256_MAX_BYTES {
+            std::fs::read(path).ok().map(|b| sha256_hex(&b))
+        } else {
+            None
+        };
+        Some(Self {
+            len,
+            mtime_nanos,
+            sha256,
+        })
+    }
+
+    /// Capture a [`FileStamp`] from in-memory bytes.
+    pub fn of_bytes(bytes: &[u8]) -> Self {
+        Self {
+            len: bytes.len() as u64,
+            mtime_nanos: None,
+            sha256: Some(sha256_hex(bytes)),
+        }
+    }
+
+    fn from_raw(raw: polymorph_tools::fs::FileStamp) -> Self {
+        let mtime_nanos = raw
+            .1
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos());
+        Self {
+            len: raw.0,
+            mtime_nanos,
+            sha256: None,
+        }
+    }
+}
+
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher.finalize().into()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = sha256_bytes(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn sha256_file_hex(path: &Path) -> std::io::Result<String> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    Ok(out)
+}
+
+/// Content identity used for conflict detection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Fingerprint {
+    Absent,
+    Hashed { len: u64, sha256: String },
+    Meta { len: u64, mtime_nanos: Option<u128> },
+}
+
+fn fingerprint_bytes(bytes: &[u8]) -> Fingerprint {
+    Fingerprint::Hashed {
+        len: bytes.len() as u64,
+        sha256: sha256_hex(bytes),
+    }
 }
 
 /// Current identity of `path`; a directory (or any non-file) is an error.
 fn fingerprint(path: &Path) -> std::io::Result<Fingerprint> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(Some(fingerprint_bytes(&bytes))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Fingerprint::Absent),
+        Err(e) => return Err(e),
+    };
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let len = meta.len();
+    if len <= STAMP_SHA256_MAX_BYTES {
+        let bytes = std::fs::read(path)?;
+        return Ok(fingerprint_bytes(&bytes));
+    }
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos());
+    Ok(Fingerprint::Meta { len, mtime_nanos })
+}
+
+fn fingerprints_match(a: &Fingerprint, b: &Fingerprint, path: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a, b) {
+        (
+            Fingerprint::Hashed {
+                len: la,
+                sha256: ha,
+            },
+            Fingerprint::Meta { len: lb, .. },
+        )
+        | (
+            Fingerprint::Meta { len: lb, .. },
+            Fingerprint::Hashed {
+                len: la,
+                sha256: ha,
+            },
+        ) if la == lb => sha256_file_hex(path).is_ok_and(|disk_hex| disk_hex == *ha),
+        _ => false,
     }
 }
 
-/// Cheap identity of an unsnapshotted path: (length, mtime).
-type Stamp = Option<(u64, Option<std::time::SystemTime>)>;
+/// Metadata + optional SHA-256 identity of an unsnapshotted path.
+type Stamp = Option<FileStamp>;
 
 fn stamp(path: &Path) -> Stamp {
-    std::fs::metadata(path)
+    FileStamp::of_path(path)
+}
+
+fn stamps_equal(before: &Stamp, after: &Stamp) -> bool {
+    match (before, after) {
+        (None, None) => true,
+        (Some(a), Some(b)) => match (&a.sha256, &b.sha256) {
+            (Some(ha), Some(hb)) => a.len == b.len && ha == hb,
+            _ => a.len == b.len && a.mtime_nanos == b.mtime_nanos,
+        },
+        _ => false,
+    }
+}
+
+/// Summary descriptor for one unrecovered persistent rollback journal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveRollbackJournal {
+    pub run_id: String,
+    pub dir: PathBuf,
+    pub manifest_path: PathBuf,
+    pub entry_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct JournalManifest {
+    schema_version: u32,
+    run_id: String,
+    created_at_unix_secs: u64,
+    pre_drive_tracked: Vec<String>,
+    entries: Vec<JournalEntry>,
+    #[serde(default)]
+    command_dirs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+enum JournalEntrySource {
+    #[default]
+    Tool,
+    Command,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct JournalEntry {
+    rel_path: String,
+    key: String,
+    existed: bool,
+    backup_blob: Option<String>,
+    original_sha256: Option<String>,
+    #[serde(default)]
+    created_dirs: Vec<String>,
+    #[serde(default)]
+    source: JournalEntrySource,
+    #[serde(default)]
+    git_spec: Option<String>,
+    #[serde(default)]
+    before_len: Option<u64>,
+}
+
+fn active_rollback_root(workdir: &Path) -> PathBuf {
+    workdir
+        .join(polymorph_tools::fs::HARNESS_DIR)
+        .join("active-rollback")
+}
+
+fn is_valid_journal_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= 128
+        && token != "."
+        && token != ".."
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn write_file_atomic(path: &Path, bytes: &[u8], private: bool) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            if private {
+                ensure_private_dir(p)?;
+            } else {
+                std::fs::create_dir_all(p)?;
+            }
+            p
+        }
+        _ => Path::new("."),
+    };
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".polymorph-tmp-")
+        .tempfile_in(parent)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    if private {
+        set_private_file_perms(tmp.path())?;
+    }
+    tmp.persist(path).map_err(|e| e.error)?;
+    if private {
+        set_private_file_perms(path)?;
+    }
+    Ok(())
+}
+
+fn ensure_journal_dirs(run_dir: &Path) -> std::io::Result<()> {
+    if let Some(root_dir) = run_dir.parent() {
+        ensure_private_dir(root_dir)?;
+        let ignore = root_dir.join(".gitignore");
+        if !ignore.exists() {
+            let _ = write_file_atomic(&ignore, b"*\n", true);
+        }
+    }
+    ensure_private_dir(run_dir)?;
+    ensure_private_dir(&run_dir.join(JOURNAL_BLOBS_DIR))?;
+    Ok(())
+}
+
+fn persist_journal_blob(run_dir: &Path, blob_name: &str, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    if !is_valid_journal_token(blob_name) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid journal blob name",
+        ));
+    }
+    ensure_journal_dirs(run_dir)?;
+    let blob_path = run_dir.join(JOURNAL_BLOBS_DIR).join(blob_name);
+    let mut file = open_private_file(&blob_path, true, true, true)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    set_private_file_perms(&blob_path)?;
+    Ok(())
+}
+
+fn persist_journal_manifest(run_dir: &Path, manifest: &JournalManifest) -> std::io::Result<()> {
+    ensure_journal_dirs(run_dir)?;
+    let encoded = serde_json::to_vec_pretty(manifest).map_err(std::io::Error::other)?;
+    let manifest_path = run_dir.join(JOURNAL_MANIFEST_FILE);
+    write_file_atomic(&manifest_path, &encoded, true)?;
+    Ok(())
+}
+
+fn cleanup_empty_active_rollback_root(workdir: &Path) {
+    let root = active_rollback_root(workdir);
+    if !root.is_dir() {
+        return;
+    }
+    let has_dirs = std::fs::read_dir(&root)
         .ok()
-        .map(|m| (m.len(), m.modified().ok()))
+        .map(|rd| rd.flatten().any(|e| e.path().is_dir()))
+        .unwrap_or(false);
+    if !has_dirs {
+        let _ = std::fs::remove_file(root.join(".gitignore"));
+        let _ = std::fs::remove_dir(&root);
+    }
+}
+
+fn remove_journal_dir(workdir: &Path, run_dir: &Path) {
+    if run_dir.exists() {
+        let _ = std::fs::remove_dir_all(run_dir);
+    }
+    cleanup_empty_active_rollback_root(workdir);
+}
+
+/// List all unrecovered persistent rollback journals under `workdir`.
+pub fn list_active_journals(workdir: &Path) -> anyhow::Result<Vec<ActiveRollbackJournal>> {
+    let root = active_rollback_root(workdir);
+    if !root.exists() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(&root)? {
+        let entry = entry?;
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let manifest_path = dir.join(JOURNAL_MANIFEST_FILE);
+        if !manifest_path.is_file() {
+            continue;
+        }
+        let run_id = entry.file_name().to_string_lossy().into_owned();
+        if !is_valid_journal_token(&run_id) {
+            continue;
+        }
+        let entry_count = std::fs::read(&manifest_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<JournalManifest>(&bytes).ok())
+            .map(|m| m.entries.len())
+            .unwrap_or(0);
+        out.push(ActiveRollbackJournal {
+            run_id,
+            dir,
+            manifest_path,
+            entry_count,
+        });
+    }
+    out.sort_by(|a, b| a.run_id.cmp(&b.run_id));
+    Ok(out)
+}
+
+/// Return `true` when at least one unrecovered rollback journal exists under `workdir`.
+pub fn has_active_journal(workdir: &Path) -> anyhow::Result<bool> {
+    Ok(!list_active_journals(workdir)?.is_empty())
+}
+
+/// Recover the specified rollback journal (or all active journals when `run_id`
+/// is `None`), restoring modified originals atomically, unstaging and deleting
+/// drive-created files (even if staged via `git add`), and removing each
+/// recovered journal directory.
+pub fn recover_journal(workdir: &Path, run_id: Option<&str>) -> anyhow::Result<RollbackReport> {
+    if let Some(id) = run_id {
+        if !is_valid_journal_token(id) {
+            anyhow::bail!("invalid rollback run_id: {id}");
+        }
+    }
+    let mut journals = list_active_journals(workdir)?;
+    if let Some(id) = run_id {
+        journals.retain(|j| j.run_id == id);
+        if journals.is_empty() {
+            anyhow::bail!("active rollback journal not found for run_id: {id}");
+        }
+    }
+
+    let mut loaded: Vec<(ActiveRollbackJournal, JournalManifest)> = Vec::new();
+    for j in journals {
+        let bytes = std::fs::read(&j.manifest_path)?;
+        let manifest: JournalManifest = serde_json::from_slice(&bytes).map_err(|e| {
+            anyhow::anyhow!(
+                "invalid rollback manifest {}: {e}",
+                j.manifest_path.display()
+            )
+        })?;
+        loaded.push((j, manifest));
+    }
+    loaded.sort_by(|a, b| {
+        a.1.created_at_unix_secs
+            .cmp(&b.1.created_at_unix_secs)
+            .then_with(|| a.0.run_id.cmp(&b.0.run_id))
+    });
+
+    let mut report = RollbackReport::default();
+    for (journal, manifest) in loaded.into_iter().rev() {
+        let failed_before = report.failed.len();
+        let pre_tracked: HashSet<String> =
+            manifest.pre_drive_tracked.iter().map(|p| fold(p)).collect();
+
+        for entry in manifest.entries.iter().rev() {
+            let target = workdir.join(&entry.rel_path);
+            if !entry.existed {
+                if !pre_tracked.contains(&fold(&entry.rel_path)) {
+                    if let Err(err) = unstage_if_tracked(workdir, &entry.rel_path) {
+                        report.failed.push((entry.rel_path.clone(), err));
+                        continue;
+                    }
+                }
+                match std::fs::remove_file(&target) {
+                    Ok(()) => report.removed.push(entry.rel_path.clone()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        report
+                            .failed
+                            .push((entry.rel_path.clone(), format!("cannot delete: {e}")));
+                        continue;
+                    }
+                }
+                let mut created_dirs: Vec<PathBuf> =
+                    entry.created_dirs.iter().map(|d| workdir.join(d)).collect();
+                created_dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+                for dir in created_dirs {
+                    if std::fs::remove_dir(&dir).is_ok() {
+                        report.removed_dirs.push(rel_shown(workdir, &dir));
+                    }
+                }
+            } else if let Some(blob_name) = entry.backup_blob.as_deref() {
+                if !is_valid_journal_token(blob_name) {
+                    report
+                        .failed
+                        .push((entry.rel_path.clone(), "invalid journal blob name".into()));
+                    continue;
+                }
+                let blob_path = journal.dir.join(JOURNAL_BLOBS_DIR).join(blob_name);
+                let bytes = match std::fs::read(&blob_path) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        report.failed.push((
+                            entry.rel_path.clone(),
+                            format!("cannot read backup blob {blob_name}: {e}"),
+                        ));
+                        continue;
+                    }
+                };
+                if let Some(expected_sha) = entry.original_sha256.as_deref() {
+                    let actual_sha = sha256_hex(&bytes);
+                    if actual_sha != expected_sha {
+                        report.failed.push((
+                            entry.rel_path.clone(),
+                            format!("backup blob checksum mismatch for {blob_name}"),
+                        ));
+                        continue;
+                    }
+                }
+                match write_file_atomic(&target, &bytes, false) {
+                    Ok(()) => report.restored.push(entry.rel_path.clone()),
+                    Err(e) => report
+                        .failed
+                        .push((entry.rel_path.clone(), format!("cannot restore: {e}"))),
+                }
+            } else if let Some(spec) = entry.git_spec.as_deref() {
+                match fetch_git_original(
+                    workdir,
+                    Some(spec),
+                    false,
+                    entry.before_len,
+                    RESTORE_MAX_FILE_BYTES,
+                ) {
+                    Ok(Some(bytes)) => match write_file_atomic(&target, &bytes, false) {
+                        Ok(()) => report.restored.push(entry.rel_path.clone()),
+                        Err(e) => report
+                            .failed
+                            .push((entry.rel_path.clone(), format!("cannot restore: {e}"))),
+                    },
+                    Ok(None) => {}
+                    Err(reason) => report.unrestorable.push((entry.rel_path.clone(), reason)),
+                }
+            } else {
+                report.unrestorable.push((
+                    entry.rel_path.clone(),
+                    "journal entry has no backup blob".into(),
+                ));
+            }
+        }
+
+        let mut dirs: Vec<PathBuf> = manifest
+            .command_dirs
+            .iter()
+            .map(|d| workdir.join(d))
+            .collect();
+        dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+        for dir in dirs {
+            if std::fs::remove_dir(&dir).is_ok() {
+                report.removed_dirs.push(rel_shown(workdir, &dir));
+            }
+        }
+
+        if report.failed.len() == failed_before {
+            remove_journal_dir(workdir, &journal.dir);
+        }
+    }
+
+    Ok(report)
+}
+
+/// Remove the specified rollback journal (or all active journals when `run_id`
+/// is `None`) without modifying worktree files. Returns the number of journals
+/// discarded.
+pub fn discard_journal(workdir: &Path, run_id: Option<&str>) -> anyhow::Result<usize> {
+    if let Some(id) = run_id {
+        if !is_valid_journal_token(id) {
+            anyhow::bail!("invalid rollback run_id: {id}");
+        }
+    }
+    let mut journals = list_active_journals(workdir)?;
+    if let Some(id) = run_id {
+        journals.retain(|j| j.run_id == id);
+        if journals.is_empty() {
+            anyhow::bail!("active rollback journal not found for run_id: {id}");
+        }
+    }
+    let count = journals.len();
+    for j in journals {
+        if j.dir.exists() {
+            std::fs::remove_dir_all(&j.dir)?;
+        }
+    }
+    cleanup_empty_active_rollback_root(workdir);
+    Ok(count)
 }
 
 /// What the path held before the drive first touched it.
@@ -130,7 +663,7 @@ enum Original {
         created: bool,
         /// Size right before the first command changed it (the drive-start
         /// size: nothing tracked it earlier). A clean file's bytes need not
-        /// be the checkout form — under `autocrlf` an LF file is clean —
+        /// match checkout CRLF normalization (under `autocrlf` an LF file is clean),
         /// so the blob form whose length matches is the proven original.
         before_len: Option<u64>,
     },
@@ -164,13 +697,19 @@ struct Entry {
 struct State {
     entries: Vec<Entry>,
     stored: u64,
+    archived_bytes: u64,
     /// What the tree held when the guard armed (command-change originals).
     start: Option<DriveStart>,
+    /// Pre-drive `git ls-files` snapshot (case-folded on Windows).
+    pre_drive_tracked: Option<HashSet<String>>,
     /// Restorable command-changed entries so far.
     command_files: usize,
     /// Directories fixer commands created (removed on rollback, deepest
     /// first, only while empty).
     command_dirs: Vec<PathBuf>,
+    /// Persistent journal manifest (lazily created on first mutation).
+    journal: Option<JournalManifest>,
+    journal_blob_seq: u64,
 }
 
 /// Drive-start facts command-changed originals are proven from.
@@ -197,6 +736,8 @@ enum DriveStart {
 #[derive(Debug)]
 pub struct RestoreLedger {
     root: PathBuf,
+    run_id: String,
+    journal_dir: PathBuf,
     archive: Option<PathBuf>,
     max_file: u64,
     max_total: u64,
@@ -214,8 +755,8 @@ impl RestoreLedger {
         static DRIVES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let stamp = format!(
             "{}-{}-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0),
             std::process::id(),
@@ -224,13 +765,16 @@ impl RestoreLedger {
         let archive = root
             .join(polymorph_tools::fs::HARNESS_DIR)
             .join(ATTEMPTS_DIR)
-            .join(stamp);
-        Self::with_limits(
+            .join(&stamp);
+        let mut ledger = Self::with_limits(
             root,
             Some(archive),
             RESTORE_MAX_FILE_BYTES,
             RESTORE_MAX_TOTAL_BYTES,
-        )
+        );
+        ledger.run_id = stamp.clone();
+        ledger.journal_dir = active_rollback_root(&ledger.root).join(stamp);
+        ledger
     }
 
     /// Explicit archive dir (`None` = no archive) and caps (tests).
@@ -240,14 +784,202 @@ impl RestoreLedger {
         max_file: u64,
         max_total: u64,
     ) -> Self {
+        static LIMIT_DRIVES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let run_id = format!(
+            "{}-{}-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+            std::process::id(),
+            LIMIT_DRIVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let journal_dir = active_rollback_root(&root).join(&run_id);
         Self {
             root,
+            run_id,
+            journal_dir,
             archive,
             max_file,
             max_total,
             change_cap: crate::command_changes::DEFAULT_COMMAND_CHANGE_MAX_FILES,
             state: Mutex::new(State::default()),
         }
+    }
+
+    /// Unique run identifier of this ledger's persistent rollback journal.
+    pub fn run_id(&self) -> &str {
+        &self.run_id
+    }
+
+    /// Remove this ledger's active rollback journal directory after a clean pass.
+    pub fn cleanup_journal(&self) {
+        self.lock().journal = None;
+        remove_journal_dir(&self.root, &self.journal_dir);
+    }
+
+    fn ensure_pre_drive_tracked(&self, state: &mut State) -> HashSet<String> {
+        if let Some(existing) = &state.pre_drive_tracked {
+            return existing.clone();
+        }
+        let tracked = capture_git_ls_files(&self.root);
+        let set: HashSet<String> = tracked.into_iter().map(|p| fold(&p)).collect();
+        state.pre_drive_tracked = Some(set.clone());
+        set
+    }
+
+    fn ensure_journal_manifest<'a>(&self, state: &'a mut State) -> &'a mut JournalManifest {
+        if state.journal.is_none() {
+            let tracked = if let Some(existing) = &state.pre_drive_tracked {
+                let mut v: Vec<String> = existing.iter().cloned().collect();
+                v.sort();
+                v
+            } else {
+                let mut v = capture_git_ls_files(&self.root);
+                v.sort();
+                let set: HashSet<String> = v.iter().map(|p| fold(p)).collect();
+                state.pre_drive_tracked = Some(set);
+                v
+            };
+            let created_at_unix_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            state.journal = Some(JournalManifest {
+                schema_version: JOURNAL_SCHEMA_VERSION,
+                run_id: self.run_id.clone(),
+                created_at_unix_secs,
+                pre_drive_tracked: tracked,
+                entries: Vec::new(),
+                command_dirs: Vec::new(),
+            });
+        }
+        state.journal.as_mut().expect("journal initialized")
+    }
+
+    /// Record the exact pre-edit bytes of a contained file immediately before
+    /// `str_replace` writes to disk, persisting the original bytes to the
+    /// active rollback journal before returning `Ok(())`.
+    pub fn snapshot_pre_edit(&self, canonical_path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+        let path = strip_verbatim(canonical_path);
+        let key = path_key(&path);
+        let mut state = self.lock();
+        if let Some(entry) = state.entries.iter_mut().find(|e| e.key == key) {
+            entry.in_flight = true;
+            return Ok(());
+        }
+        let len = bytes.len() as u64;
+        let original = if len > self.max_file {
+            Original::Unrestorable {
+                reason: format!("{len} bytes, over the {}-byte per-file cap", self.max_file),
+                before: stamp(&path),
+            }
+        } else if state.stored + len > self.max_total {
+            Original::Unrestorable {
+                reason: format!(
+                    "drive-wide snapshot budget ({} bytes) exhausted",
+                    self.max_total
+                ),
+                before: stamp(&path),
+            }
+        } else {
+            state.stored += len;
+            Original::Bytes(bytes.to_vec())
+        };
+        let shown = self.shown(&path);
+        let entry = Entry {
+            path,
+            key,
+            shown,
+            original,
+            created_dirs: Vec::new(),
+            last_write: None,
+            in_flight: true,
+        };
+        self.persist_entry_to_journal_checked(&mut state, &entry, JournalEntrySource::Tool)
+            .map_err(|err| anyhow::anyhow!("failed to persist rollback journal: {err}"))?;
+        state.entries.push(entry);
+        Ok(())
+    }
+
+    /// Wire this ledger as `registry`'s synchronous `str_replace` pre-edit
+    /// snapshot hook so original bytes are durably journaled before every
+    /// `str_replace` write lands.
+    pub fn attach_to_registry(self: &Arc<Self>, registry: &mut polymorph_tools::Registry) {
+        let ledger = Arc::clone(self);
+        registry.set_pre_edit_snapshot(Arc::new(move |path: &Path, bytes: &[u8]| {
+            ledger.snapshot_pre_edit(path, bytes)
+        }));
+    }
+
+    fn persist_entry_to_journal(
+        &self,
+        state: &mut State,
+        entry: &Entry,
+        source: JournalEntrySource,
+    ) {
+        if let Err(err) = self.persist_entry_to_journal_checked(state, entry, source) {
+            tracing::warn!("failed to persist rollback journal entry: {err}");
+        }
+    }
+
+    fn persist_entry_to_journal_checked(
+        &self,
+        state: &mut State,
+        entry: &Entry,
+        source: JournalEntrySource,
+    ) -> std::io::Result<()> {
+        let (existed, blob_bytes, original_sha256, git_spec, before_len) = match &entry.original {
+            Original::Absent => (false, None, None, None, None),
+            Original::Bytes(bytes) => (
+                true,
+                Some(bytes.clone()),
+                Some(sha256_hex(bytes)),
+                None,
+                None,
+            ),
+            Original::GitStart {
+                spec,
+                created,
+                before_len,
+                ..
+            } => {
+                if *created {
+                    (false, None, None, None, *before_len)
+                } else {
+                    (true, None, None, spec.clone(), *before_len)
+                }
+            }
+            Original::Unrestorable { .. } => return Ok(()),
+        };
+
+        let mut backup_blob = None;
+        if let Some(bytes) = blob_bytes {
+            state.journal_blob_seq += 1;
+            let blob_name = format!("blob-{:06}.bin", state.journal_blob_seq);
+            persist_journal_blob(&self.journal_dir, &blob_name, &bytes)?;
+            backup_blob = Some(blob_name);
+        }
+
+        let created_dirs: Vec<String> = entry.created_dirs.iter().map(|d| self.shown(d)).collect();
+        let rel_path = entry.shown.clone();
+        let key = entry.key.clone();
+        let manifest = self.ensure_journal_manifest(state);
+        if !manifest.entries.iter().any(|e| e.key == key) {
+            manifest.entries.push(JournalEntry {
+                rel_path,
+                key,
+                existed,
+                backup_blob,
+                original_sha256,
+                created_dirs,
+                source,
+                git_spec,
+                before_len,
+            });
+            persist_journal_manifest(&self.journal_dir, manifest)?;
+        }
+        Ok(())
     }
 
     /// The fixer's `[agent] command_change_max_files` (`0` = detection off,
@@ -262,9 +994,18 @@ impl RestoreLedger {
     /// when the guard arms, before the drive's first mutation; later calls
     /// are no-ops.
     pub fn capture_start(&self) {
-        if self.change_cap == 0 || self.lock().start.is_some() {
+        let mut state = self.lock();
+        if state.pre_drive_tracked.is_none() {
+            let tracked: HashSet<String> = capture_git_ls_files(&self.root)
+                .into_iter()
+                .map(|p| fold(&p))
+                .collect();
+            state.pre_drive_tracked = Some(tracked);
+        }
+        if self.change_cap == 0 || state.start.is_some() {
             return;
         }
+        drop(state);
         let start = capture_drive_start(&self.root, self.change_cap);
         self.lock().start.get_or_insert(start);
     }
@@ -279,25 +1020,31 @@ impl RestoreLedger {
             return;
         }
         let mut state = self.lock();
+        let mut dirs_added = false;
         for d in &diff.created_dirs {
             let dir = workdir.join(d);
             if dir.strip_prefix(&self.root).is_ok() && !state.command_dirs.contains(&dir) {
                 state.command_dirs.push(dir);
+                dirs_added = true;
             }
         }
         for c in &diff.changes {
             let path = workdir.join(&c.rel);
             let key = path_key(&path);
-            if state.entries.iter().any(|e| e.key == key) {
-                continue; // tracked: `refresh` adopts the command's bytes
+            if let Some(existing) = state.entries.iter_mut().find(|e| e.key == key) {
+                if !matches!(existing.original, Original::Unrestorable { .. }) {
+                    record(existing);
+                }
+                continue;
             }
             if path.strip_prefix(&self.root).is_err() {
                 continue;
             }
             let rel = self.shown(&path);
+            let before_stamp = c.before.map(FileStamp::from_raw);
             let unrestorable = |reason: &str| Original::Unrestorable {
                 reason: reason.to_string(),
-                before: c.before,
+                before: before_stamp.clone(),
             };
             let created = c.kind == ChangeKind::Created;
             let original = if state.command_files >= RESTORE_MAX_COMMAND_FILES {
@@ -359,7 +1106,17 @@ impl RestoreLedger {
                 in_flight: false,
             };
             record(&mut entry);
+            self.persist_entry_to_journal(&mut state, &entry, JournalEntrySource::Command);
             state.entries.push(entry);
+        }
+        if dirs_added && state.journal.is_some() {
+            let cmd_dirs: Vec<String> = state.command_dirs.iter().map(|d| self.shown(d)).collect();
+            if let Some(manifest) = state.journal.as_mut() {
+                manifest.command_dirs = cmd_dirs;
+                if let Err(err) = persist_journal_manifest(&self.journal_dir, manifest) {
+                    tracing::warn!("failed to persist rollback manifest dirs: {err}");
+                }
+            }
         }
     }
 
@@ -430,7 +1187,7 @@ impl RestoreLedger {
                 },
             };
             let shown = self.shown(&path);
-            state.entries.push(Entry {
+            let entry = Entry {
                 path,
                 key,
                 shown,
@@ -438,7 +1195,10 @@ impl RestoreLedger {
                 created_dirs,
                 last_write: None,
                 in_flight: true,
-            });
+            };
+            // Persist original bytes and manifest BEFORE the first mutation lands.
+            self.persist_entry_to_journal(&mut state, &entry, JournalEntrySource::Tool);
+            state.entries.push(entry);
         }
     }
 
@@ -460,13 +1220,17 @@ impl RestoreLedger {
     }
 
     /// After a fixer command or a whole fix turn (verify commands
-    /// included): adopt the current state of every tracked file as the
-    /// drive's own — a formatter the fixer ran is the drive's write, not a
-    /// conflict. Also adopts any edit someone else made since the last
-    /// record (the documented window; the archive still keeps it).
+    /// included): adopt the current state of tracked files without ever
+    /// discarding pre-drive originals or misclassifying drive-created entries
+    /// as pre-existing. Unsnapshotted entries and unreadable files keep their
+    /// existing state.
     pub fn refresh(&self) {
         let mut state = self.lock();
         for entry in state.entries.iter_mut() {
+            if matches!(entry.original, Original::Unrestorable { .. }) {
+                entry.in_flight = false;
+                continue;
+            }
             record(entry);
         }
     }
@@ -475,11 +1239,13 @@ impl RestoreLedger {
     /// one file unwind in order), and empty the ledger: a second call is a
     /// no-op. Never touches a conflicted file.
     pub fn rollback(&self) -> RollbackReport {
-        let (entries, mut dirs) = {
+        let (entries, mut dirs, pre_tracked) = {
             let mut state = self.lock();
+            let pre_tracked = self.ensure_pre_drive_tracked(&mut state);
             (
                 std::mem::take(&mut state.entries),
                 std::mem::take(&mut state.command_dirs),
+                pre_tracked,
             )
         };
         let mut report = RollbackReport::default();
@@ -487,7 +1253,7 @@ impl RestoreLedger {
             if entry.in_flight {
                 record(&mut entry);
             }
-            self.restore_one(entry, &mut report);
+            self.restore_one(entry, &pre_tracked, &mut report);
         }
         // Deepest first; `remove_dir` refuses non-empty dirs, so anything
         // left in one (kept output, a human's file) keeps it.
@@ -497,17 +1263,25 @@ impl RestoreLedger {
                 report.removed_dirs.push(self.shown(&dir));
             }
         }
+        if report.failed.is_empty() {
+            self.cleanup_journal();
+        }
         report
     }
 
-    fn restore_one(&self, entry: Entry, report: &mut RollbackReport) {
+    fn restore_one(
+        &self,
+        entry: Entry,
+        pre_tracked: &HashSet<String>,
+        report: &mut RollbackReport,
+    ) {
         let fetched: Option<Vec<u8>>;
         let original: Option<&[u8]> = match &entry.original {
             Original::Absent => None,
             Original::Bytes(bytes) => Some(bytes),
             Original::Unrestorable { reason, before } => {
                 // Only worth reporting when the file changed at all.
-                if stamp(&entry.path) != *before {
+                if !stamps_equal(before, &stamp(&entry.path)) {
                     report
                         .unrestorable
                         .push((entry.shown.clone(), reason.clone()));
@@ -530,7 +1304,9 @@ impl RestoreLedger {
                 }
             },
         };
-        let original_fp = original.map(fingerprint_bytes);
+        let original_fp = original
+            .map(fingerprint_bytes)
+            .unwrap_or(Fingerprint::Absent);
         let current = match fingerprint(&entry.path) {
             Ok(fp) => fp,
             Err(e) => {
@@ -540,37 +1316,63 @@ impl RestoreLedger {
                 return;
             }
         };
-        if current == original_fp {
+        if fingerprints_match(&current, &original_fp, &entry.path) {
             return; // unchanged (never written, or written back)
         }
-        if entry.last_write != Some(current) {
+        let matches_last = entry
+            .last_write
+            .as_ref()
+            .is_some_and(|lw| fingerprints_match(lw, &current, &entry.path));
+        if !matches_last {
             report.conflicts.push(entry.shown.clone());
             return;
         }
-        // A command-created file goes only while git still calls it
-        // untracked and not ignored (a staged or ignored file is not ours).
+        // A drive-created file that was staged via `git add` after drive start
+        // is unstaged and removed; unstaged ignored command output stays put.
+        let is_drive_created = original.is_none();
+        let staged_after_start = is_drive_created && !pre_tracked.contains(&fold(&entry.shown));
         if let (None, Original::GitStart { rel, .. }) = (original, &entry.original) {
-            if let Some(reason) = self.git_keeps(rel) {
+            if let Some(reason) = self.git_keeps(rel, pre_tracked) {
                 report.unrestorable.push((entry.shown.clone(), reason));
                 return;
             }
         }
-        if current.is_some() {
-            if let Err(e) = self.archive_file(&entry.path) {
-                report.failed.push((
-                    entry.shown.clone(),
-                    format!("not archived ({e}); left in place"),
-                ));
-                return;
+        if current != Fingerprint::Absent {
+            match self.archive_file(&entry.path) {
+                Ok(true) => {
+                    if report.archive.is_none() {
+                        report.archive = self.archive.as_ref().map(|a| self.shown(a));
+                    }
+                }
+                Ok(false) => {
+                    // Oversized relative to archive caps: warn and continue rollback.
+                }
+                Err(e) => {
+                    report.failed.push((
+                        entry.shown.clone(),
+                        format!("not archived ({e}); left in place"),
+                    ));
+                    return;
+                }
             }
         }
         match original {
             None => {
-                if let Err(e) = std::fs::remove_file(&entry.path) {
-                    report
-                        .failed
-                        .push((entry.shown.clone(), format!("cannot delete: {e}")));
-                    return;
+                if staged_after_start {
+                    if let Err(err) = unstage_if_tracked(&self.root, &entry.shown) {
+                        report.failed.push((entry.shown.clone(), err));
+                        return;
+                    }
+                }
+                match std::fs::remove_file(&entry.path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        report
+                            .failed
+                            .push((entry.shown.clone(), format!("cannot delete: {e}")));
+                        return;
+                    }
                 }
                 report.removed.push(entry.shown.clone());
                 for dir in &entry.created_dirs {
@@ -581,137 +1383,44 @@ impl RestoreLedger {
                     }
                 }
             }
-            Some(bytes) => {
-                if let Some(parent) = entry.path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                match std::fs::write(&entry.path, bytes) {
-                    Ok(()) => report.restored.push(entry.shown.clone()),
-                    Err(e) => report
-                        .failed
-                        .push((entry.shown.clone(), format!("cannot restore: {e}"))),
-                }
-            }
-        }
-        if current.is_some() && report.archive.is_none() {
-            report.archive = self.archive.as_ref().map(|a| self.shown(a));
+            Some(bytes) => match write_file_atomic(&entry.path, bytes, false) {
+                Ok(()) => report.restored.push(entry.shown.clone()),
+                Err(e) => report
+                    .failed
+                    .push((entry.shown.clone(), format!("cannot restore: {e}"))),
+            },
         }
     }
 
-    /// `git` in the root.
-    fn git(&self, args: &[&str]) -> std::io::Result<std::process::Output> {
-        std::process::Command::new("git")
-            .arg("-C")
-            .arg(&self.root)
-            .args(args)
-            .output()
-    }
-
-    /// A [`Original::GitStart`] original: the blob's work-tree bytes, or
-    /// `None` (absence) when the drive-start commit has no such path and
-    /// the command created the file. An error is the not-restorable reason.
-    ///
-    /// "Clean in `git status`" proves the file's CONTENT, not its bytes:
-    /// with `autocrlf` (or an `eol`/filter attribute) both the checkout
-    /// form and the stored form are clean. `before_len` (the drive-start
-    /// size) picks the form: the checkout form (`--filters`) when its
-    /// length matches, else the stored blob when its length matches, else
-    /// nothing is proven. For line-ending conversion the length is a
-    /// proof: a clean file whose CRLF count is neither 0 nor every line
-    /// has a length neither form has.
+    /// A [`Original::GitStart`] original fetched safely without running repository filters.
     fn git_original(
         &self,
         spec: Option<&str>,
         created: bool,
         before_len: Option<u64>,
     ) -> Result<Option<Vec<u8>>, String> {
-        let gone = |what: &str| {
-            if created {
-                Ok(None)
-            } else {
-                // Changed, not created, yet not in the commit: the path
-                // spelling and git disagree (case?) — prove nothing.
-                Err(format!(
-                    "changed by a fixer command; {what}, so its original is not provable"
-                ))
-            }
-        };
-        let Some(spec) = spec else {
-            return gone("the branch had no commit at drive start");
-        };
-        let unavailable = |e: std::io::Error| format!("git unavailable at rollback ({e})");
-        if !self
-            .git(&["cat-file", "-e", spec])
-            .map_err(unavailable)?
-            .status
-            .success()
-        {
-            return gone("the drive-start commit has no such file");
-        }
-        let size = self.git(&["cat-file", "-s", spec]).map_err(unavailable)?;
-        let size: u64 = String::from_utf8_lossy(&size.stdout)
-            .trim()
-            .parse()
-            .map_err(|_| "git cat-file -s gave no size".to_string())?;
-        if size > self.max_file {
-            return Err(format!(
-                "{size} bytes at drive start, over the {}-byte per-file cap",
-                self.max_file
-            ));
-        }
-        let out = self
-            .git(&["cat-file", "--filters", spec])
-            .map_err(unavailable)?;
-        if !out.status.success() {
-            return Err(format!(
-                "git cat-file --filters failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        let Some(want) = before_len else {
-            return Ok(Some(out.stdout));
-        };
-        let checkout = out.stdout.len() as u64;
-        if checkout == want {
-            return Ok(Some(out.stdout));
-        }
-        if size == want {
-            let raw = self.git(&["cat-file", "blob", spec]).map_err(unavailable)?;
-            if raw.status.success() && raw.stdout.len() as u64 == want {
-                return Ok(Some(raw.stdout));
-            }
-        }
-        Err(format!(
-            "changed by a fixer command; its drive-start size ({want} bytes) matches neither the drive-start commit's checkout form ({checkout} bytes) nor its stored form ({size} bytes), so its original bytes are not provable (line endings or a filter differ from a checkout)"
-        ))
+        fetch_git_original(&self.root, spec, created, before_len, self.max_file)
     }
 
-    /// Why a command-created file must stay (`None` = delete it): tracked
-    /// now (a command staged it), ignored, or git cannot tell.
-    fn git_keeps(&self, rel: &str) -> Option<String> {
-        // Literal pathspec: no glob magic in file names (`check-ignore`
-        // takes plain paths and refuses pathspec magic).
-        match self.git(&[
-            "--literal-pathspecs",
-            "ls-files",
-            "--error-unmatch",
-            "--",
-            rel,
-        ]) {
-            Ok(o) if o.status.success() => {
-                return Some(
-                    "created by a fixer command and tracked now (staged); left in place".into(),
-                )
+    /// Why a command-created file must stay (`None` = unstage if newly staged and delete):
+    /// tracked before drive start, ignored, or git cannot tell.
+    fn git_keeps(&self, rel: &str, pre_tracked: &HashSet<String>) -> Option<String> {
+        match is_git_tracked(&self.root, rel) {
+            Ok(true) => {
+                if pre_tracked.contains(&fold(rel)) {
+                    return Some(
+                        "created by a fixer command and already tracked at drive start; left in place"
+                            .into(),
+                    );
+                }
+                return None;
             }
-            Ok(_) => {}
-            Err(e) => return Some(format!("git unavailable at rollback ({e}); left in place")),
+            Ok(false) => {}
+            Err(e) => return Some(format!("{e}; left in place")),
         }
-        match self
-            .git(&["check-ignore", "-q", "--", rel])
-            .map(|o| o.status.code())
-        {
-            Ok(Some(1)) => None,
-            Ok(Some(0)) => {
+        match git_safe_run(&self.root, &["check-ignore", "-q", "--", rel]) {
+            Ok(o) if o.status.is_some_and(|s| s.code() == Some(1)) => None,
+            Ok(o) if o.status.is_some_and(|s| s.code() == Some(0)) => {
                 Some("created by a fixer command and ignored by git; left in place".into())
             }
             _ => Some("git check-ignore failed; left in place".into()),
@@ -719,11 +1428,35 @@ impl RestoreLedger {
     }
 
     /// Copy the drive's version of `path` into the attempt archive (no-op
-    /// without one). Paths outside the root land under `_outside/`.
-    fn archive_file(&self, path: &Path) -> std::io::Result<()> {
+    /// without one). Enforces [`ATTEMPTS_MAX_FILE_BYTES`] per file and
+    /// [`ATTEMPTS_MAX_RUN_BYTES`] per run, skipping oversized files with a
+    /// warning rather than failing rollback.
+    fn archive_file(&self, path: &Path) -> std::io::Result<bool> {
         let Some(archive) = &self.archive else {
-            return Ok(());
+            return Ok(false);
         };
+        let file_len = std::fs::metadata(path)?.len();
+        if file_len > ATTEMPTS_MAX_FILE_BYTES {
+            tracing::warn!(
+                "skipping archive of {} ({} bytes exceeds {}-byte per-file cap)",
+                path.display(),
+                file_len,
+                ATTEMPTS_MAX_FILE_BYTES
+            );
+            return Ok(false);
+        }
+        {
+            let state = self.lock();
+            if state.archived_bytes.saturating_add(file_len) > ATTEMPTS_MAX_RUN_BYTES {
+                tracing::warn!(
+                    "skipping archive of {} ({} bytes would exceed {}-byte per-run cap)",
+                    path.display(),
+                    file_len,
+                    ATTEMPTS_MAX_RUN_BYTES
+                );
+                return Ok(false);
+            }
+        }
         let rel: PathBuf = match path.strip_prefix(&self.root) {
             Ok(rel) => rel.to_path_buf(),
             Err(_) => std::iter::once(std::ffi::OsStr::new("_outside"))
@@ -735,30 +1468,216 @@ impl RestoreLedger {
         };
         let dest = archive.join(rel);
         if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)?;
+            ensure_private_dir(parent)?;
         }
         // Keep the archive out of `git status` and every gitignore-aware
         // tool, whatever the project's own ignore rules say.
         if let Some(attempts) = archive.parent() {
             let ignore = attempts.join(".gitignore");
             if !ignore.exists() {
-                let _ = std::fs::write(&ignore, "*\n");
+                let _ = write_file_atomic(&ignore, b"*\n", true);
             }
         }
-        std::fs::copy(path, &dest).map(|_| ())
+        std::fs::copy(path, &dest)?;
+        let _ = set_private_file_perms(&dest);
+        let mut state = self.lock();
+        state.archived_bytes = state.archived_bytes.saturating_add(file_len);
+        Ok(true)
     }
 
     /// Root-relative `/`-separated spelling when under the root.
     fn shown(&self, path: &Path) -> String {
-        match path.strip_prefix(&self.root) {
-            Ok(rel) => rel
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy())
-                .collect::<Vec<_>>()
-                .join("/"),
-            Err(_) => path.display().to_string(),
+        rel_shown(&self.root, path)
+    }
+}
+
+fn strip_verbatim(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
         }
     }
+    path.to_path_buf()
+}
+
+fn rel_shown(root: &Path, path: &Path) -> String {
+    let clean_path = strip_verbatim(path);
+    let clean_root = strip_verbatim(root);
+    let rel = clean_path.strip_prefix(&clean_root).ok().or_else(|| {
+        std::fs::canonicalize(root).ok().and_then(|canon| {
+            let canon_root = strip_verbatim(&canon);
+            clean_path.strip_prefix(canon_root).ok()
+        })
+    });
+    match rel {
+        Some(rel) => rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/"),
+        None => clean_path.display().to_string(),
+    }
+}
+
+fn git_safe_run(
+    root: &Path,
+    args: &[&str],
+) -> Result<TreeOutput, polymorph_core::git_safe::GitSafeError> {
+    run_git_std(
+        Some(root),
+        args,
+        false,
+        &EnvScrubPolicy::default(),
+        GIT_TIMEOUT,
+        OutputLimit::default(),
+    )
+}
+
+fn capture_git_ls_files(root: &Path) -> Vec<String> {
+    let Ok(out) = git_safe_run(root, &["ls-files", "-z"]) else {
+        return Vec::new();
+    };
+    if !out.status.is_some_and(|s| s.success()) {
+        return Vec::new();
+    }
+    out.stdout
+        .split(|&b| b == 0)
+        .filter(|p| !p.is_empty())
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .collect()
+}
+
+fn is_git_tracked(root: &Path, rel: &str) -> Result<bool, String> {
+    let out = git_safe_run(
+        root,
+        &[
+            "--literal-pathspecs",
+            "ls-files",
+            "--error-unmatch",
+            "--",
+            rel,
+        ],
+    )
+    .map_err(|e| format!("git unavailable at rollback ({e})"))?;
+    Ok(out.status.is_some_and(|s| s.success()))
+}
+
+fn unstage_if_tracked(root: &Path, rel: &str) -> Result<(), String> {
+    let tracked = match is_git_tracked(root, rel) {
+        Ok(t) => t,
+        Err(_) => return Ok(()),
+    };
+    if !tracked {
+        return Ok(());
+    }
+    let reset_ok = git_safe_run(root, &["--literal-pathspecs", "reset", "--", rel])
+        .is_ok_and(|o| o.status.is_some_and(|s| s.success()));
+    if reset_ok && !is_git_tracked(root, rel).unwrap_or(true) {
+        return Ok(());
+    }
+    // Unborn HEAD (no commits yet): `git reset -- <file>` fails, so fall back
+    // to `git rm --cached -f -- <file>` through the hardened git command builder.
+    let mut cmd = git_std_command(Some(root), &EnvScrubPolicy::default());
+    cmd.args(["--literal-pathspecs", "rm", "--cached", "-f", "--", rel]);
+    let out = run_std_with_timeout(&mut cmd, GIT_TIMEOUT, OutputLimit::default())
+        .map_err(|e| format!("failed to unstage {rel}: {e}"))?;
+    if out.timed_out {
+        return Err(format!("timed out unstaging {rel}"));
+    }
+    if out.status.is_some_and(|s| s.success()) || !is_git_tracked(root, rel).unwrap_or(true) {
+        Ok(())
+    } else {
+        Err(format!(
+            "cannot unstage {rel}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+fn lf_to_crlf(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut prev = 0u8;
+    for &b in bytes {
+        if b == b'\n' && prev != b'\r' {
+            out.push(b'\r');
+        }
+        out.push(b);
+        prev = b;
+    }
+    out
+}
+
+fn fetch_git_original(
+    root: &Path,
+    spec: Option<&str>,
+    created: bool,
+    before_len: Option<u64>,
+    max_file: u64,
+) -> Result<Option<Vec<u8>>, String> {
+    let gone = |what: &str| {
+        if created {
+            Ok(None)
+        } else {
+            Err(format!(
+                "changed by a fixer command; {what}, so its original is not provable"
+            ))
+        }
+    };
+    let Some(spec) = spec else {
+        return gone("the branch had no commit at drive start");
+    };
+    let unavailable =
+        |e: polymorph_core::git_safe::GitSafeError| format!("git unavailable at rollback ({e})");
+    if !git_safe_run(root, &["cat-file", "-e", spec])
+        .map_err(unavailable)?
+        .status
+        .is_some_and(|s| s.success())
+    {
+        return gone("the drive-start commit has no such file");
+    }
+    let size_out = git_safe_run(root, &["cat-file", "-s", spec]).map_err(unavailable)?;
+    let size: u64 = String::from_utf8_lossy(&size_out.stdout)
+        .trim()
+        .parse()
+        .map_err(|_| "git cat-file -s gave no size".to_string())?;
+    if size > max_file {
+        return Err(format!(
+            "{size} bytes at drive start, over the {max_file}-byte per-file cap"
+        ));
+    }
+    let raw = git_safe_run(root, &["cat-file", "blob", spec]).map_err(unavailable)?;
+    if !raw.status.is_some_and(|s| s.success()) {
+        return Err(format!(
+            "git cat-file blob failed: {}",
+            String::from_utf8_lossy(&raw.stderr).trim()
+        ));
+    }
+    let Some(want) = before_len else {
+        return Ok(Some(raw.stdout));
+    };
+    if raw.stdout.len() as u64 == want {
+        return Ok(Some(raw.stdout));
+    }
+    // Pure-Rust LF->CRLF expansion handles clean `core.autocrlf=true` checkouts
+    // without executing repository-configured smudge/clean filter commands.
+    if !raw.stdout.contains(&0) {
+        let crlf = lf_to_crlf(&raw.stdout);
+        if crlf.len() as u64 == want {
+            return Ok(Some(crlf));
+        }
+        return Err(format!(
+            "changed by a fixer command; its drive-start size ({want} bytes) matches neither the drive-start commit's checkout form ({} bytes) nor its stored form ({size} bytes), so its original bytes are not provable (line endings or a filter differ from a checkout)",
+            crlf.len()
+        ));
+    }
+    Err(format!(
+        "changed by a fixer command; its drive-start size ({want} bytes) does not match its stored form ({size} bytes), so its original bytes are not provable"
+    ))
 }
 
 /// Case-folded on Windows (the [`path_key`] rule) for set lookups.
@@ -774,15 +1693,11 @@ fn fold(rel: &str) -> String {
 /// `HEAD` in a work tree, else a stamp walk capped at `max_files`.
 fn capture_drive_start(root: &Path, max_files: usize) -> DriveStart {
     let git = |args: &[&str]| {
-        std::process::Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(args)
-            .output()
+        git_safe_run(root, args)
             .ok()
-            .filter(|o| o.status.success())
+            .filter(|o| o.status.is_some_and(|s| s.success()))
     };
-    let line = |o: std::process::Output| {
+    let line = |o: TreeOutput| {
         String::from_utf8_lossy(&o.stdout)
             .trim_end_matches(['\r', '\n'])
             .to_string()
@@ -841,8 +1756,9 @@ fn record(entry: &mut Entry) {
 }
 
 /// The files a `write`/`edit` call is about to touch, resolved exactly as
-/// the tools resolve them: `write`'s path, each edit section path and every
-/// `MV` destination (an unparseable patch touches nothing).
+/// the tools resolve them: `write`'s path, each hashline edit section path and
+/// every `MV` destination, and `str_replace`'s `path` (unparseable/unsafe
+/// targets touch nothing).
 fn mutation_targets(workdir: &Path, tool: &str, args: &serde_json::Value) -> Vec<PathBuf> {
     match tool {
         "write" => args
@@ -851,23 +1767,34 @@ fn mutation_targets(workdir: &Path, tool: &str, args: &serde_json::Value) -> Vec
             .map(|p| vec![polymorph_tools::resolve_tool_path(workdir, p)])
             .unwrap_or_default(),
         "edit" => {
-            let Some(patch) = args
+            let mut out = Vec::new();
+            let mut seen_keys = HashSet::new();
+            let mut push_unique = |p: PathBuf| {
+                let clean = strip_verbatim(&p);
+                if seen_keys.insert(path_key(&clean)) {
+                    out.push(clean);
+                }
+            };
+            if let Some(patch) = args
                 .get("patch")
                 .and_then(|p| p.as_str())
                 .and_then(|p| polymorph_tools::hashline::parse(p).ok())
-            else {
-                return Vec::new();
-            };
-            let mut out = Vec::new();
-            for sec in &patch.sections {
-                let dests = sec.ops.iter().filter_map(|op| match op {
-                    polymorph_tools::hashline::Op::MoveFile { dest } => Some(dest.as_str()),
-                    _ => None,
-                });
-                for raw in std::iter::once(sec.path.as_str()).chain(dests) {
-                    if let Ok(p) = polymorph_tools::hashline::apply::contain(workdir, raw) {
-                        out.push(p);
+            {
+                for sec in &patch.sections {
+                    let dests = sec.ops.iter().filter_map(|op| match op {
+                        polymorph_tools::hashline::Op::MoveFile { dest } => Some(dest.as_str()),
+                        _ => None,
+                    });
+                    for raw in std::iter::once(sec.path.as_str()).chain(dests) {
+                        if let Ok(p) = polymorph_tools::hashline::apply::contain(workdir, raw) {
+                            push_unique(p);
+                        }
                     }
+                }
+            }
+            if let Some(raw) = args.get("path").and_then(|p| p.as_str()) {
+                if let Ok(p) = polymorph_core::path_guard::contain_within(workdir, Path::new(raw)) {
+                    push_unique(p);
                 }
             }
             out
@@ -876,11 +1803,12 @@ fn mutation_targets(workdir: &Path, tool: &str, args: &serde_json::Value) -> Vec
     }
 }
 
-/// Lexical identity of a path (`.`/`..` folded; case-folded on Windows,
-/// where `Foo.rs` and `foo.rs` are one file).
+/// Lexical identity of a path (`.`/`..` folded; verbatim prefix stripped on
+/// Windows; case-folded on Windows, where `Foo.rs` and `foo.rs` are one file).
 fn path_key(path: &Path) -> String {
+    let clean = strip_verbatim(path);
     let mut parts: Vec<String> = Vec::new();
-    for comp in path.components() {
+    for comp in clean.components() {
         match comp {
             Component::CurDir => {}
             Component::ParentDir => {
@@ -1016,20 +1944,19 @@ fn plural(n: usize) -> &'static str {
 /// `git status --porcelain` lines under `root` (outside the harness dir),
 /// `None` when `root` is not in a work tree or git is unavailable.
 pub fn git_status_lines(root: &Path) -> Option<BTreeSet<String>> {
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args([
+    let out = git_safe_run(
+        root,
+        &[
             "--no-optional-locks",
             "status",
             "--porcelain=v1",
             "--untracked-files=normal",
             "--",
             ".",
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
+        ],
+    )
+    .ok()?;
+    if !out.status.is_some_and(|s| s.success()) {
         return None;
     }
     // Porcelain paths are repo-root-relative: the harness dir may sit
@@ -1082,9 +2009,10 @@ impl RollbackGuard {
         self
     }
 
-    /// The drive passed: keep every change.
+    /// The drive passed: keep every change and clear the active journal.
     pub fn commit(mut self) {
         self.armed = false;
+        self.ledger.cleanup_journal();
     }
 
     /// The drive did not pass: restore and report.
@@ -2000,5 +2928,247 @@ mod tests {
         let report = l.rollback();
         assert!(root.join("new.txt").exists());
         assert!(report.unrestorable[0].1.contains("not captured"));
+    }
+
+    #[test]
+    fn rollback_journal_recovers_after_crash_and_removes_git_added_created_files() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(args)
+                .output()
+        };
+        if !git(&["init", "-q"]).is_ok_and(|o| o.status.success()) {
+            eprintln!(
+                "SKIP rollback_journal_recovers_after_crash_and_removes_git_added_created_files: no git"
+            );
+            return;
+        }
+        for args in [
+            &["config", "user.name", "t"][..],
+            &["config", "user.email", "t@example.invalid"],
+            &["config", "core.autocrlf", "false"],
+            &["config", "commit.gpgsign", "false"],
+        ] {
+            assert!(git(args).unwrap().status.success());
+        }
+        let original = b"original line one\r\noriginal line two\r\n";
+        std::fs::write(root.join("existing.txt"), original).unwrap();
+        assert!(git(&["add", "existing.txt"]).unwrap().status.success());
+        assert!(git(&["commit", "-q", "-m", "initial"])
+            .unwrap()
+            .status
+            .success());
+
+        // Start a drive, mutate an existing file, create and `git add` a new file,
+        // then drop the ledger WITHOUT calling rollback() to simulate a hard crash.
+        {
+            let l = RestoreLedger::new(root.to_path_buf());
+            l.capture_start();
+            drive_write(&l, root, "existing.txt", b"corrupted mid-drive\n");
+            drive_write(&l, root, "new_staged.txt", b"created and staged\n");
+            assert!(git(&["add", "new_staged.txt"]).unwrap().status.success());
+            let ls = git(&["ls-files", "new_staged.txt"]).unwrap();
+            assert_eq!(String::from_utf8_lossy(&ls.stdout).trim(), "new_staged.txt");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let journals = list_active_journals(root).unwrap();
+                assert_eq!(journals.len(), 1);
+                let dir_mode = std::fs::metadata(&journals[0].dir)
+                    .unwrap()
+                    .permissions()
+                    .mode();
+                let manifest_mode = std::fs::metadata(&journals[0].manifest_path)
+                    .unwrap()
+                    .permissions()
+                    .mode();
+                assert_eq!(dir_mode & 0o777, 0o700);
+                assert_eq!(manifest_mode & 0o777, 0o600);
+            }
+            drop(l);
+        }
+
+        assert!(has_active_journal(root).unwrap());
+        let journals = list_active_journals(root).unwrap();
+        assert_eq!(journals.len(), 1);
+        assert_eq!(journals[0].entry_count, 2);
+
+        let report = recover_journal(root, None).unwrap();
+        assert_eq!(std::fs::read(root.join("existing.txt")).unwrap(), original);
+        assert!(!root.join("new_staged.txt").exists());
+        let ls_after = git(&["ls-files", "new_staged.txt"]).unwrap();
+        assert!(
+            String::from_utf8_lossy(&ls_after.stdout).trim().is_empty(),
+            "staged created file must be removed from git index"
+        );
+        assert!(report.failed.is_empty(), "{report:?}");
+        assert!(!has_active_journal(root).unwrap());
+    }
+
+    #[test]
+    fn rollback_journal_recovers_git_added_file_on_unborn_head_and_discard_leaves_tree() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(args)
+                .output()
+        };
+        if !git(&["init", "-q"]).is_ok_and(|o| o.status.success()) {
+            eprintln!("SKIP unborn head test: no git");
+            return;
+        }
+        {
+            let l = RestoreLedger::new(root.to_path_buf());
+            l.capture_start();
+            drive_write(&l, root, "unborn_staged.txt", b"new file on unborn head\n");
+            assert!(git(&["add", "unborn_staged.txt"]).unwrap().status.success());
+            drop(l);
+        }
+        assert!(has_active_journal(root).unwrap());
+        let report = recover_journal(root, None).unwrap();
+        assert!(!root.join("unborn_staged.txt").exists());
+        let ls_after = git(&["ls-files", "unborn_staged.txt"]).unwrap();
+        assert!(String::from_utf8_lossy(&ls_after.stdout).trim().is_empty());
+        assert!(report.failed.is_empty(), "{report:?}");
+        assert!(!has_active_journal(root).unwrap());
+
+        // Verify discard removes the journal without touching worktree edits.
+        {
+            let l = RestoreLedger::new(root.to_path_buf());
+            drive_write(&l, root, "kept.txt", b"keep me");
+            drop(l);
+        }
+        assert!(has_active_journal(root).unwrap());
+        let discarded = discard_journal(root, None).unwrap();
+        assert_eq!(discarded, 1);
+        assert!(!has_active_journal(root).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(root.join("kept.txt")).unwrap(),
+            "keep me"
+        );
+    }
+
+    #[test]
+    fn file_stamp_sha256_detects_same_length_edit() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("same_len.txt");
+        std::fs::write(&file, b"abcd").unwrap();
+        let s1 = FileStamp::of_path(&file).unwrap();
+        assert!(s1.sha256.is_some());
+        std::fs::write(&file, b"wxyz").unwrap();
+        let s2 = FileStamp::of_path(&file).unwrap();
+        assert!(s2.sha256.is_some());
+        assert_eq!(s1.len, s2.len);
+        assert_ne!(s1.sha256, s2.sha256);
+
+        let l = ledger(d.path());
+        drive_write(&l, d.path(), "same_len.txt", b"1234");
+        // Same-length replacement immediately afterward must be detected as a conflict.
+        std::fs::write(&file, b"5678").unwrap();
+        let report = l.rollback();
+        assert_eq!(report.conflicts, ["same_len.txt"]);
+        assert_eq!(std::fs::read(&file).unwrap(), b"5678");
+    }
+
+    #[test]
+    fn archive_skips_file_over_8mib_without_blocking_rollback() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let orig = b"small original".to_vec();
+        std::fs::write(root.join("grow.bin"), &orig).unwrap();
+        let l = ledger(root);
+        let big = vec![b'z'; (ATTEMPTS_MAX_FILE_BYTES + 1) as usize];
+        drive_write(&l, root, "grow.bin", &big);
+        let report = l.rollback();
+        assert_eq!(std::fs::read(root.join("grow.bin")).unwrap(), orig);
+        assert_eq!(report.restored, ["grow.bin"]);
+        assert!(report.failed.is_empty(), "{report:?}");
+        assert!(report.archive.is_none());
+    }
+
+    #[tokio::test]
+    async fn str_replace_dirty_file_journaled_rolled_back_and_crash_recovered() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let original = b"fn answer() -> i32 { 41 } // dirty local edit\r\n".to_vec();
+        std::fs::write(root.join("lib.rs"), &original).unwrap();
+
+        let make_reg = |ledger: &Arc<RestoreLedger>| {
+            let mut reg = polymorph_tools::Registry::default();
+            reg.register(polymorph_tools::ToolDef {
+                name: "edit".into(),
+                description: "edit".into(),
+            })
+            .unwrap();
+            reg.set_edit_format(polymorph_core::config::EditFormat::StrReplace);
+            ledger.attach_to_registry(&mut reg);
+            reg
+        };
+
+        let ctx = polymorph_tools::ToolCallContext::new(
+            root.to_path_buf(),
+            polymorph_tools::Gate::new(vec!["edit:lib.rs".into()], vec![]),
+            tokio_util::sync::CancellationToken::new(),
+        );
+        let args = serde_json::json!({
+            "path": "lib.rs",
+            "old_string": "41",
+            "new_string": "99",
+        });
+
+        // 1. Live rollback via attach_to_registry (str_replace hook) + after_mutation.
+        let l1 = Arc::new(RestoreLedger::new(root.to_path_buf()));
+        let reg1 = make_reg(&l1);
+        reg1.call("edit", args.clone(), &ctx).await.unwrap();
+        l1.after_mutation(root, "edit", &args);
+        assert!(std::fs::read_to_string(root.join("lib.rs"))
+            .unwrap()
+            .contains("99"));
+        let report1 = l1.rollback();
+        assert_eq!(std::fs::read(root.join("lib.rs")).unwrap(), original);
+        assert_eq!(report1.restored, ["lib.rs"]);
+        assert!(report1.failed.is_empty(), "{report1:?}");
+        assert!(!has_active_journal(root).unwrap());
+
+        // 2. Simulated crash recovery (drop without rollback) via recover_journal.
+        {
+            let l2 = Arc::new(RestoreLedger::new(root.to_path_buf()));
+            let reg2 = make_reg(&l2);
+            reg2.call("edit", args.clone(), &ctx).await.unwrap();
+            drop(l2);
+        }
+        assert!(std::fs::read_to_string(root.join("lib.rs"))
+            .unwrap()
+            .contains("99"));
+        assert!(has_active_journal(root).unwrap());
+        let report2 = recover_journal(root, None).unwrap();
+        assert_eq!(std::fs::read(root.join("lib.rs")).unwrap(), original);
+        assert_eq!(report2.restored, ["lib.rs"]);
+        assert!(report2.failed.is_empty(), "{report2:?}");
+        assert!(!has_active_journal(root).unwrap());
+
+        // 3. Direct before_mutation / after_mutation without attach_to_registry.
+        let l3 = RestoreLedger::new(root.to_path_buf());
+        let mut reg3 = polymorph_tools::Registry::default();
+        reg3.register(polymorph_tools::ToolDef {
+            name: "edit".into(),
+            description: "edit".into(),
+        })
+        .unwrap();
+        reg3.set_edit_format(polymorph_core::config::EditFormat::StrReplace);
+        l3.before_mutation(root, "edit", &args);
+        reg3.call("edit", args.clone(), &ctx).await.unwrap();
+        l3.after_mutation(root, "edit", &args);
+        let report3 = l3.rollback();
+        assert_eq!(std::fs::read(root.join("lib.rs")).unwrap(), original);
+        assert_eq!(report3.restored, ["lib.rs"]);
+        assert!(report3.failed.is_empty(), "{report3:?}");
     }
 }

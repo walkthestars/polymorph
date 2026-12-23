@@ -12,6 +12,7 @@
 # headed process hangs).
 import json
 import os
+import sys
 
 OUT = os.environ.get('RDOC_OUT', '')
 MODE = os.environ.get('RDOC_MODE', 'draws')
@@ -20,10 +21,14 @@ result = {'ok': False}
 
 def finish():
     try:
-        with open(OUT, 'w') as f:
+        with open(OUT, 'w', encoding='utf-8', newline='\n') as f:
             json.dump(result, f)
-    except Exception:
-        pass
+    except Exception as exc:
+        try:
+            sys.stderr.write('renderdoc_query: failed to write RDOC_OUT (%r): %s\n' % (OUT, exc))
+            sys.stderr.flush()
+        except Exception:
+            pass
     try:
         from PySide2.QtWidgets import QApplication
         app = QApplication.instance()

@@ -19,6 +19,7 @@ pub mod registry;
 pub mod renderdoc;
 pub mod script_hooks;
 pub mod split;
+pub mod str_replace;
 pub mod web;
 
 pub use eval::{
@@ -31,12 +32,13 @@ pub use eval_str::{
 };
 pub use exec::{ExecError, ExecResult};
 pub use fs::{FsError, GrepHit, ReadPage};
-pub use gate::{Denied, Gate};
+pub use gate::{Denied, Gate, LayeredGate};
 pub use hooks::{
     AskRegistry, HookDecision, HookEvent, HookRegistry, PickOption, PickOutcome, PickRequest,
     PromptRequest, Prompter, MAX_ASK_OPTIONS,
 };
 pub use script_hooks::{ScriptHook, ScriptOn};
+pub use str_replace::resolve_edit_format;
 
 /// Typed tool-call fault (bench forensics): denials stay distinguishable
 /// from execution failures WITHOUT string-sniffing — match the variant,
@@ -137,10 +139,20 @@ fn summarized(value: &serde_json::Value) -> String {
     }
 }
 
+type SharedSnapshotFn = std::sync::Arc<dyn Fn(&Path, &[u8]) -> anyhow::Result<()> + Send + Sync>;
+
+struct SnapshotHook(SharedSnapshotFn);
+
+impl std::fmt::Debug for SnapshotHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SnapshotHook(..)")
+    }
+}
+
 /// Registry: name → definition. Populated by `inventory`-style explicit registration calls (no
 /// magic re-export from core). Owns the hashline snapshot store: tags mint and verify against ONE
 /// store per registry, so an `edit` sees tags minted through the same registry.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Registry {
     tools: BTreeMap<String, ToolDef>,
     snapshots: tokio::sync::Mutex<hashline::SnapshotStore>,
@@ -159,6 +171,39 @@ pub struct Registry {
     /// `bash` output bounding: streams over the threshold spill to `.polymorph/tool-output/` and
     /// reach the model as digests.
     output_spill: output::SpillConfig,
+    /// Active edit tool format (`Hashline` by default for compatibility).
+    edit_format: polymorph_core::config::EditFormat,
+    /// When true, outbound web tools and URI schemes are hard-denied.
+    offline: bool,
+    /// Optional compiled protected-path policy applied to `write`/`edit`.
+    protected_paths: Option<polymorph_core::path_guard::ProtectedPaths>,
+    /// Optional pre-edit snapshot callback invoked by `str_replace` before write.
+    pre_edit_snapshot: Option<SnapshotHook>,
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self {
+            tools: BTreeMap::new(),
+            snapshots: tokio::sync::Mutex::default(),
+            mcp: tokio::sync::Mutex::default(),
+            lsp: tokio::sync::Mutex::default(),
+            dap: tokio::sync::Mutex::default(),
+            dap_sessions: tokio::sync::Mutex::default(),
+            renderdoc: tokio::sync::Mutex::default(),
+            web: tokio::sync::Mutex::default(),
+            mcp_schemas: BTreeMap::new(),
+            hooks: HookRegistry::default(),
+            scripts: Vec::new(),
+            ask: AskRegistry::default(),
+            scan_hidden: Vec::new(),
+            output_spill: output::SpillConfig::default(),
+            edit_format: polymorph_core::config::EditFormat::Hashline,
+            offline: false,
+            protected_paths: None,
+            pre_edit_snapshot: None,
+        }
+    }
 }
 
 impl Registry {
@@ -194,12 +239,57 @@ impl Registry {
         self.mcp.lock().await.connected()
     }
 
-    /// Schema for one tool: enrolled server schemas first, then the built-in static table.
+    /// Schema for one tool: enrolled server schemas first, then active edit
+    /// format override, then the built-in static table.
     pub fn schema_of(&self, name: &str) -> Option<serde_json::Value> {
+        if name == "edit" && self.edit_format == polymorph_core::config::EditFormat::StrReplace {
+            return Some(str_replace::edit_schema());
+        }
         self.mcp_schemas
             .get(name)
             .cloned()
             .or_else(|| Self::schema(name))
+    }
+
+    /// Return the schema for `"edit"` matching the selected edit format.
+    pub fn schema_for_edit_format(format: polymorph_core::config::EditFormat) -> serde_json::Value {
+        match format {
+            polymorph_core::config::EditFormat::StrReplace => str_replace::edit_schema(),
+            polymorph_core::config::EditFormat::Auto
+            | polymorph_core::config::EditFormat::Hashline => {
+                Self::schema("edit").expect("built-in edit schema must exist")
+            }
+        }
+    }
+
+    /// Set the active edit format (`Hashline` or `StrReplace`).
+    pub fn set_edit_format(&mut self, format: polymorph_core::config::EditFormat) {
+        self.edit_format = format;
+    }
+
+    /// Active edit format configured on this registry.
+    pub fn edit_format(&self) -> polymorph_core::config::EditFormat {
+        self.edit_format
+    }
+
+    /// Enable or disable offline/localhost-only mode for web tools and schemes.
+    pub fn set_offline(&mut self, offline: bool) {
+        self.offline = offline;
+    }
+
+    /// Whether offline/localhost-only mode is active on this registry.
+    pub fn is_offline(&self) -> bool {
+        self.offline
+    }
+
+    /// Attach a compiled protected-path ruleset enforced by `write`/`edit`.
+    pub fn set_protected_paths(&mut self, rules: polymorph_core::path_guard::ProtectedPaths) {
+        self.protected_paths = Some(rules);
+    }
+
+    /// Attach a pre-edit snapshot callback invoked before `str_replace` writes.
+    pub fn set_pre_edit_snapshot(&mut self, cb: SharedSnapshotFn) {
+        self.pre_edit_snapshot = Some(SnapshotHook(cb));
     }
 
     pub fn names(&self) -> Vec<String> {
@@ -597,10 +687,15 @@ impl Registry {
     /// Enrolled serica address, or localhost defaults when unwired
     /// (fail-soft: refused connects name `base_url` + `serica server`).
     pub async fn web_spec(&self) -> web::WebSpec {
-        self.web.lock().await.clone().unwrap_or_else(|| {
+        let spec = self.web.lock().await.clone().unwrap_or_else(|| {
             web::validate(web::DEFAULT_BASE_URL, web::DEFAULT_TIMEOUT_SECS)
                 .expect("hardcoded web defaults must validate")
-        })
+        });
+        if self.offline {
+            spec.with_offline(true)
+        } else {
+            spec
+        }
     }
 
     /// Take the pending LSP notice, if any (enforcement telemetry).
@@ -654,7 +749,11 @@ impl Registry {
                 paths.push(path.to_string());
             }
         } else if tool == "edit" {
-            if let Some(patch) = args.get("patch").and_then(serde_json::Value::as_str) {
+            if self.edit_format == polymorph_core::config::EditFormat::StrReplace {
+                if let Some(path) = args.get("path").and_then(serde_json::Value::as_str) {
+                    paths.push(path.to_string());
+                }
+            } else if let Some(patch) = args.get("patch").and_then(serde_json::Value::as_str) {
                 if let Ok(parsed) = hashline::parse(patch) {
                     for sec in &parsed.sections {
                         // A `MV` section's file now lives at its destination:
@@ -761,7 +860,7 @@ impl Registry {
         match name {
             "read" => self.call_read(&args, ctx).await,
             "write" => {
-                let out = call_write(&args, ctx).await?;
+                let out = self.call_write(&args, ctx).await?;
                 // Write-through: the server sees every write; the
                 // write itself already succeeded — enforcement cannot fail
                 // it (post_write returns (), never Err).
@@ -819,29 +918,100 @@ impl Registry {
         }
     }
 
+    async fn call_write(
+        &self,
+        args: &serde_json::Value,
+        ctx: &ToolCallContext,
+    ) -> Result<serde_json::Value, CallError> {
+        let path = arg_str(args, "write", "path")?;
+        let content = args
+            .get("content")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("write: `content` must be a string"))?;
+        ctx.gate
+            .check(&format!("write:{path}"))
+            .map_err(CallError::Denied)?;
+        let target = match self.protected_paths.as_ref() {
+            Some(rules) => rules.check_writable(&ctx.workdir, Path::new(&path)),
+            None => polymorph_core::path_guard::ProtectedPaths::compile(
+                &ctx.workdir,
+                &polymorph_core::path_guard::ProtectedPathsOptions::default(),
+            )
+            .and_then(|rules| rules.check_writable(&ctx.workdir, Path::new(&path))),
+        }
+        .map_err(|e| CallError::Failed(anyhow::anyhow!("write: {e}")))?;
+        fs::write_text(&target, content).map_err(|e| anyhow::anyhow!("write: {e}"))?;
+        Ok(serde_json::json!({ "bytes_written": content.len() }))
+    }
+
     async fn call_edit(
         &self,
         args: &serde_json::Value,
         ctx: &ToolCallContext,
     ) -> Result<serde_json::Value, CallError> {
+        if self.edit_format == polymorph_core::config::EditFormat::StrReplace {
+            let path = arg_str(args, "edit", "path")?;
+            let old_string = args
+                .get("old_string")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("edit: `old_string` must be a string"))?;
+            let new_string = args
+                .get("new_string")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("edit: `new_string` must be a string"))?;
+            let snap_ref = self
+                .pre_edit_snapshot
+                .as_ref()
+                .map(|s| s.0.as_ref() as str_replace::PreEditSnapshot<'_>);
+            let report = str_replace::apply_str_replace(
+                &ctx.workdir,
+                &ctx.gate,
+                self.protected_paths.as_ref(),
+                &path,
+                old_string,
+                new_string,
+                snap_ref,
+            )
+            .map_err(|err| match err {
+                str_replace::StrReplaceError::Denied(d) => CallError::Denied(d),
+                other => CallError::Failed(anyhow::anyhow!("{other}")),
+            })?;
+            return Ok(serde_json::json!({
+                "files": [
+                    {
+                        "path": report.path,
+                        "action": "Edited",
+                        "bytes_before": report.bytes_before,
+                        "bytes_after": report.bytes_after,
+                    }
+                ],
+            }));
+        }
+
         let patch = arg_str(args, "edit", "patch")?;
-        // Path-level gating: every section target gates before anything
-        // validates or writes (apply itself is all-or-nothing, but the gate
-        // must speak first). Parse errors bail here with the parser's text.
-        let parsed = hashline::parse(&patch)
-            //.context (not format!) keeps the typed HashlineError in the chain for the bench
-            // classifier — Display text stays "edit: invalid patch:..." either way.
-            .context("edit: invalid patch")?;
+        // Path-level gating: every section target (and MV destination) gates
+        // before anything validates or writes.
+        let parsed = hashline::parse(&patch).context("edit: invalid patch")?;
         for sec in &parsed.sections {
             ctx.gate
                 .check(&format!("edit:{}", sec.path))
                 .map_err(CallError::Denied)?;
+            for op in &sec.ops {
+                if let hashline::Op::MoveFile { dest } = op {
+                    ctx.gate
+                        .check(&format!("edit:{dest}"))
+                        .map_err(CallError::Denied)?;
+                }
+            }
         }
         let store = self.snapshots.lock().await;
-        let report = hashline::apply_text_to_disk(&patch, &ctx.workdir, &store)
-            // Same chain discipline as parse above: apply faults stay
-            // downcastable (StaleTag et al.), Display unchanged.
-            .context("edit: apply failed")?;
+        let report = hashline::apply_text_to_disk_with_protection(
+            &patch,
+            &ctx.workdir,
+            &store,
+            self.protected_paths.as_ref(),
+        )
+        .context("edit: apply failed")?;
         Ok(serde_json::json!({
             "files": report
                 .files
@@ -878,13 +1048,14 @@ impl Registry {
         ctx.gate
             .check(&format!("{tool}:{path}"))
             .map_err(CallError::Denied)?;
+        let abs = polymorph_core::path_guard::contain_within(&ctx.workdir, Path::new(&path))
+            .map_err(|e| CallError::Failed(anyhow::anyhow!("{tool}: {e}")))?;
         let Some(language) = lsp::language_of(&path) else {
             return Ok(serde_json::json!({
                 "uri": null, "result": null,
                 "note": format!("no language route for {path:?} — plain read stands"),
             }));
         };
-        let abs = resolve_path(ctx, &path);
         let bytes = std::fs::read(&abs)
             .map_err(|e| anyhow::anyhow!("{tool}: cannot read {path:?}: {e}"))?;
         if bytes.iter().take(8192).any(|&b| b == 0) {
@@ -1274,7 +1445,11 @@ impl Registry {
             .map_err(CallError::Failed)?;
         let echo = value.to_string();
         let (output, truncated) = if echo.len() > renderdoc::MAX_SCRIPT_ECHO {
-            (echo[..renderdoc::MAX_SCRIPT_ECHO].to_string(), true)
+            let mut end = renderdoc::MAX_SCRIPT_ECHO;
+            while !echo.is_char_boundary(end) {
+                end -= 1;
+            }
+            (echo[..end].to_string(), true)
         } else {
             (echo, false)
         };
@@ -1467,60 +1642,96 @@ impl Registry {
         }
     }
 
-    /// Read a file — or a `web://` URL through serica. Gate stays first, unchanged position;
-    /// `web://` reuses the `read:{path}` grant.
+    /// Read a file or routed URI scheme.
+    ///
+    /// Inspects `scheme_of(&path)` before calling the permission gate so
+    /// outbound web schemes, `git://`, `renderdoc://`, and unknown schemes
+    /// never reuse the local `read:` grant.
     async fn call_read(
         &self,
         args: &serde_json::Value,
         ctx: &ToolCallContext,
     ) -> Result<serde_json::Value, CallError> {
         let path = arg_str(args, "read", "path")?;
+        if let Some(scheme) = scheme_of(&path) {
+            let scheme_lower = scheme.to_ascii_lowercase();
+            let rest = path.split_once("://").map(|(_, r)| r).unwrap_or_default();
+            match scheme_lower.as_str() {
+                "web" | "gh" | "npm" | "arxiv" | "http" | "https" => {
+                    ctx.gate
+                        .check(&format!("web_extract:{path}"))
+                        .map_err(CallError::Denied)?;
+                    if self.offline {
+                        return Err(CallError::Denied(Denied {
+                            call: format!("web_extract:{path}"),
+                            rule: "offline".to_string(),
+                        }));
+                    }
+                    return match scheme_lower.as_str() {
+                        "web" => {
+                            let url = if let Some((inner_scheme, _)) = rest.split_once("://") {
+                                let inner_lower = inner_scheme.to_ascii_lowercase();
+                                if !matches!(inner_lower.as_str(), "http" | "https") {
+                                    return Err(CallError::Failed(anyhow::anyhow!(
+                                        "read web: disallowed inner scheme `{inner_scheme}://` (only http:// and https:// are permitted)"
+                                    )));
+                                }
+                                rest.to_string()
+                            } else {
+                                format!("https://{rest}")
+                            };
+                            self.call_scheme_extract(&url, None).await
+                        }
+                        "http" | "https" => self.call_scheme_extract(&path, None).await,
+                        "gh" => {
+                            let (url, fragment) = web::github_url(rest).map_err(|e| {
+                                CallError::Failed(anyhow::anyhow!("read gh: {e:#}"))
+                            })?;
+                            self.call_scheme_extract(&url, fragment).await
+                        }
+                        "npm" => {
+                            let (url, fragment) = web::npm_url(rest).map_err(|e| {
+                                CallError::Failed(anyhow::anyhow!("read npm: {e:#}"))
+                            })?;
+                            self.call_scheme_extract(&url, fragment).await
+                        }
+                        "arxiv" => {
+                            let (url, fragment) = web::arxiv_url(rest).map_err(|e| {
+                                CallError::Failed(anyhow::anyhow!("read arxiv: {e:#}"))
+                            })?;
+                            self.call_scheme_extract(&url, fragment).await
+                        }
+                        _ => unreachable!(),
+                    };
+                }
+                "git" => {
+                    ctx.gate
+                        .check(&format!("split_plan:{rest}"))
+                        .map_err(CallError::Denied)?;
+                    return self.call_git_split_url(rest, ctx).await;
+                }
+                "renderdoc" => {
+                    ctx.gate
+                        .check(&format!("renderdoc:{rest}"))
+                        .map_err(CallError::Denied)?;
+                    return self.call_renderdoc_url(rest, ctx).await;
+                }
+                _ => {
+                    return Err(CallError::Failed(anyhow::anyhow!(
+                        "read: `{scheme}://` is not a served scheme (`web://`, `gh://`, `npm://`, `arxiv://`, `renderdoc://`, `git://`)"
+                    )));
+                }
+            }
+        }
         ctx.gate
             .check(&format!("read:{path}"))
             .map_err(CallError::Denied)?;
-        if let Some(rest) = path.strip_prefix("web://") {
-            // Bare hosts are shorthand for https (serica needs a full
-            // URL: bare `example.com` answered
-            // INVALID_QUERY). An embedded scheme passes through as-is.
-            let url = if rest.contains("://") {
-                rest.to_string()
-            } else {
-                format!("https://{rest}")
-            };
-            return self.call_scheme_extract(&url, None).await;
-        }
-        // Scheme handlers: scheme URL → fetch URL + fragment echo. Gate stays the single `read:{path}`
-        // check above.
-        if let Some(rest) = path.strip_prefix("gh://") {
-            let (url, fragment) = web::github_url(rest)
-                .map_err(|e| CallError::Failed(anyhow::anyhow!("read gh: {e:#}")))?;
-            return self.call_scheme_extract(&url, fragment).await;
-        }
-        if let Some(rest) = path.strip_prefix("npm://") {
-            let (url, fragment) = web::npm_url(rest)
-                .map_err(|e| CallError::Failed(anyhow::anyhow!("read npm: {e:#}")))?;
-            return self.call_scheme_extract(&url, fragment).await;
-        }
-        if let Some(rest) = path.strip_prefix("arxiv://") {
-            let (url, fragment) = web::arxiv_url(rest)
-                .map_err(|e| CallError::Failed(anyhow::anyhow!("read arxiv: {e:#}")))?;
-            return self.call_scheme_extract(&url, fragment).await;
-        }
-        if let Some(rest) = path.strip_prefix("renderdoc://") {
-            return self.call_renderdoc_url(rest, ctx).await;
-        }
-        if let Some(rest) = path.strip_prefix("git://") {
-            return self.call_git_split_url(rest, ctx).await;
-        }
-        if let Some(scheme) = scheme_of(&path) {
-            return Err(CallError::Failed(anyhow::anyhow!(
-                "read: `{scheme}://` is not a served scheme (`web://`, `gh://`, `npm://`, `arxiv://`, `renderdoc://`, `git://`)"
-            )));
-        }
+        let target = polymorph_core::path_guard::contain_within(&ctx.workdir, Path::new(&path))
+            .map_err(|e| CallError::Failed(anyhow::anyhow!("read: {e}")))?;
         let offset = arg_opt_u64(args, "read", "offset")?.unwrap_or(1) as usize;
         let limit = arg_opt_u64(args, "read", "limit")?.unwrap_or(0) as usize;
-        let page = fs::read_text(&resolve_path(ctx, &path), offset, limit)
-            .map_err(|e| anyhow::anyhow!("read: {e}"))?;
+        let page =
+            fs::read_text(&target, offset, limit).map_err(|e| anyhow::anyhow!("read: {e}"))?;
         Ok(serde_json::json!({
             "lines": page.lines,
             "start_line": page.start_line,
@@ -1543,6 +1754,12 @@ impl Registry {
         ctx.gate
             .check(&format!("{TOOL}:{q}"))
             .map_err(CallError::Denied)?;
+        if self.offline {
+            return Err(CallError::Denied(Denied {
+                call: format!("{TOOL}:{q}"),
+                rule: "offline".to_string(),
+            }));
+        }
         let page = arg_opt_u64(args, TOOL, "page")?.unwrap_or(1);
         let page: u32 = page
             .try_into()
@@ -1572,6 +1789,12 @@ impl Registry {
         ctx.gate
             .check(&format!("{TOOL}:{url}"))
             .map_err(CallError::Denied)?;
+        if self.offline {
+            return Err(CallError::Denied(Denied {
+                call: format!("{TOOL}:{url}"),
+                rule: "offline".to_string(),
+            }));
+        }
         self.call_web_extract_url(&url).await
     }
 
@@ -1723,14 +1946,8 @@ impl Registry {
         ctx.gate
             .check(&format!("{TOOL}:{repo_raw}"))
             .map_err(CallError::Denied)?;
-        // "." is the workdir spelling (fs-tool precedent: relative
-        // paths join the workdir; bare "." must not leak a trailing
-        // `/.` into the reported repo).
-        let repo = if repo_raw.trim() == "." {
-            ctx.workdir.clone()
-        } else {
-            resolve_path(ctx, &repo_raw)
-        };
+        let repo = polymorph_core::path_guard::contain_within(&ctx.workdir, Path::new(&repo_raw))
+            .map_err(|e| CallError::Failed(anyhow::anyhow!("{TOOL}: {e}")))?;
         let groups = split::plan_live(&repo, &deps)
             .await
             .map_err(CallError::Failed)?;
@@ -1753,7 +1970,8 @@ impl Registry {
                 "read: git:// serves `<repo>/split` only (got `{rest}`)"
             )));
         }
-        let repo = resolve_path(ctx, repo_raw);
+        let repo = polymorph_core::path_guard::contain_within(&ctx.workdir, Path::new(repo_raw))
+            .map_err(|e| CallError::Failed(anyhow::anyhow!("read: git:// {e}")))?;
         let groups = split::plan_live(&repo, &[])
             .await
             .map_err(CallError::Failed)?;
@@ -1965,23 +2183,6 @@ fn web_failed(tool: &str, e: web::WebError) -> CallError {
     CallError::Failed(anyhow::anyhow!("{tool}: {e}"))
 }
 
-async fn call_write(
-    args: &serde_json::Value,
-    ctx: &ToolCallContext,
-) -> Result<serde_json::Value, CallError> {
-    let path = arg_str(args, "write", "path")?;
-    let content = args
-        .get("content")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| anyhow::anyhow!("write: `content` must be a string"))?;
-    ctx.gate
-        .check(&format!("write:{path}"))
-        .map_err(CallError::Denied)?;
-    fs::write_text(&resolve_path(ctx, &path), content)
-        .map_err(|e| anyhow::anyhow!("write: {e}"))?;
-    Ok(serde_json::json!({ "bytes_written": content.len() }))
-}
-
 async fn call_grep(
     args: &serde_json::Value,
     ctx: &ToolCallContext,
@@ -1991,9 +2192,11 @@ async fn call_grep(
     ctx.gate
         .check(&format!("grep:{pattern}"))
         .map_err(CallError::Denied)?;
-    let dir = arg_opt_str(args, "dir")
-        .map(|d| resolve_path(ctx, &d))
-        .unwrap_or_else(|| ctx.workdir.clone());
+    let dir = match arg_opt_str(args, "dir") {
+        Some(d) => polymorph_core::path_guard::contain_within(&ctx.workdir, Path::new(&d))
+            .map_err(|e| CallError::Failed(anyhow::anyhow!("grep: {e}")))?,
+        None => ctx.workdir.clone(),
+    };
     let max = arg_opt_u64(args, "grep", "max_hits")?.unwrap_or(50) as usize;
     let (hits, capped) = fs::grep_files_hiding(&pattern, &dir, max.max(1), hidden)
         .map_err(|e| anyhow::anyhow!("grep: {e}"))?;
@@ -2019,9 +2222,11 @@ async fn call_glob(
     ctx.gate
         .check(&format!("glob:{pattern}"))
         .map_err(CallError::Denied)?;
-    let dir = arg_opt_str(args, "dir")
-        .map(|d| resolve_path(ctx, &d))
-        .unwrap_or_else(|| ctx.workdir.clone());
+    let dir = match arg_opt_str(args, "dir") {
+        Some(d) => polymorph_core::path_guard::contain_within(&ctx.workdir, Path::new(&d))
+            .map_err(|e| CallError::Failed(anyhow::anyhow!("glob: {e}")))?,
+        None => ctx.workdir.clone(),
+    };
     let paths =
         fs::glob_files_hiding(&pattern, &dir, hidden).map_err(|e| anyhow::anyhow!("glob: {e}"))?;
     Ok(serde_json::json!({
@@ -2090,7 +2295,12 @@ fn bash_result(
     v
 }
 
-/// The built-in tool floor: read/write/edit/grep/glob/bash. Registers descriptors only.
+/// Lean local tool floor: `read`, `write`, `edit`, `grep`, `glob`, `bash`.
+pub fn local_tool_floor() -> Vec<ToolDef> {
+    v1_tool_floor().into_iter().take(6).collect()
+}
+
+/// The built-in tool floor: read/write/edit/grep/glob/bash plus extended tools. Registers descriptors only.
 pub fn v1_tool_floor() -> Vec<ToolDef> {
     vec![
         ToolDef {
@@ -2591,12 +2801,12 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("/split"), "{err}");
-        // Gate stays first on the read path too.
+        // Gate stays first on the git:// path via split_plan:.
         let derr = r
             .call(
                 "read",
                 serde_json::json!({"path": format!("git://{repo}/split")}),
-                &denied_ctx_for(&d, &["read"]),
+                &denied_ctx_for(&d, &["split_plan"]),
             )
             .await
             .unwrap_err();
@@ -3865,5 +4075,204 @@ mod tests {
         assert!(Registry::schema("edit").unwrap()["required"]
             .to_string()
             .contains("patch"));
+    }
+
+    #[tokio::test]
+    async fn default_read_gate_denies_web_gh_npm_arxiv_git_renderdoc_schemes() {
+        let r = registry::v1_registry();
+        let d = tempfile::tempdir().unwrap();
+        let ctx = ToolCallContext::new(
+            d.path().to_path_buf(),
+            Gate::from_config(&polymorph_core::config::Permissions::default()),
+            CancellationToken::new(),
+        );
+        for uri in [
+            "web://example.com",
+            "WEB://example.com",
+            "gh://owner/repo/f.rs",
+            "npm://react",
+            "arxiv://1706.03762",
+            "http://example.com",
+            "https://example.com",
+            "git://./split",
+            "renderdoc://capture.rdc",
+        ] {
+            let err = r
+                .call("read", serde_json::json!({"path": uri}), &ctx)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, CallError::Denied(_)),
+                "expected Denied for {uri}, got {err:?}"
+            );
+        }
+
+        // Offline mode hard-denies web schemes even with an explicit web_extract allow.
+        let mut offline_r = registry::v1_registry();
+        offline_r.set_offline(true);
+        let web_allowed = ToolCallContext::new(
+            d.path().to_path_buf(),
+            Gate::new(vec!["web_extract".into(), "web_search".into()], vec![]),
+            CancellationToken::new(),
+        );
+        for uri in [
+            "web://example.com",
+            "gh://owner/repo",
+            "npm://react",
+            "arxiv://1706.03762",
+            "https://example.com",
+        ] {
+            let err = offline_r
+                .call("read", serde_json::json!({"path": uri}), &web_allowed)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, CallError::Denied(_)),
+                "expected offline Denied for {uri}, got {err:?}"
+            );
+        }
+        let err = offline_r
+            .call("web_search", serde_json::json!({"q": "rust"}), &web_allowed)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CallError::Denied(_)), "{err:?}");
+
+        // Unknown schemes fail closed even on an open gate.
+        let err = r
+            .call(
+                "read",
+                serde_json::json!({"path": "ftp://example.com/a"}),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CallError::Failed(_)) && err.to_string().contains("not a served scheme"),
+            "{err:?}"
+        );
+
+        // Windows-style drive paths are NOT treated as URI schemes.
+        assert_eq!(scheme_of(r"C:\foo\bar.rs"), None);
+        assert_eq!(scheme_of("C:/foo/bar.rs"), None);
+    }
+
+    #[tokio::test]
+    async fn registry_str_replace_mode_uses_edit_schema_and_dispatches() {
+        let mut r = registry::local_registry(false);
+        r.set_edit_format(polymorph_core::config::EditFormat::StrReplace);
+        let schema = r.schema_of("edit").unwrap();
+        assert_eq!(
+            schema["required"],
+            serde_json::json!(["path", "old_string", "new_string"])
+        );
+        let d = tempfile::tempdir().unwrap();
+        let ctx = ctx_for(&d);
+        r.call(
+            "write",
+            serde_json::json!({"path": "a.txt", "content": "hello world\n"}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        r.call(
+            "edit",
+            serde_json::json!({
+                "path": "a.txt",
+                "old_string": "world",
+                "new_string": "polymorph"
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("a.txt")).unwrap(),
+            "hello polymorph\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn grep_glob_lsp_reject_paths_outside_workdir() {
+        let r = registry::v1_registry();
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "TOKEN=hidden\n").unwrap();
+        let ctx = ctx_for(&root);
+        let outside_str = outside.path().to_string_lossy().into_owned();
+
+        // grep rejects traversal and absolute paths outside workdir.
+        for bad_dir in ["../../..", outside_str.as_str()] {
+            let err = r
+                .call(
+                    "grep",
+                    serde_json::json!({"pattern": "TOKEN", "dir": bad_dir}),
+                    &ctx,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, CallError::Failed(_)),
+                "expected grep rejection for {bad_dir}, got {err:?}"
+            );
+        }
+
+        // glob rejects traversal and absolute paths outside workdir.
+        for bad_dir in ["../../..", outside_str.as_str()] {
+            let err = r
+                .call(
+                    "glob",
+                    serde_json::json!({"pattern": "**/*", "dir": bad_dir}),
+                    &ctx,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, CallError::Failed(_)),
+                "expected glob rejection for {bad_dir}, got {err:?}"
+            );
+        }
+
+        // lsp tools reject traversal and absolute paths outside workdir.
+        let outside_rs = outside.path().join("secret.rs");
+        std::fs::write(&outside_rs, "fn main() {}\n").unwrap();
+        let outside_rs_str = outside_rs.to_string_lossy().into_owned();
+        for tool in ["lsp_definition", "lsp_references"] {
+            for bad_path in ["../../../secret.rs", outside_rs_str.as_str()] {
+                let err = r
+                    .call(
+                        tool,
+                        serde_json::json!({"path": bad_path, "line": 1, "character": 1}),
+                        &ctx,
+                    )
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(err, CallError::Failed(_)),
+                    "expected {tool} rejection for {bad_path}, got {err:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn read_web_rejects_disallowed_nested_schemes() {
+        let r = registry::v1_registry();
+        let d = tempfile::tempdir().unwrap();
+        let ctx = ctx_for(&d);
+        for bad in [
+            "web://file:///etc/passwd",
+            "web://ftp://example.com/a",
+            "web://javascript://alert(1)",
+        ] {
+            let err = r
+                .call("read", serde_json::json!({"path": bad}), &ctx)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, CallError::Failed(_))
+                    && err.to_string().contains("disallowed inner scheme"),
+                "expected disallowed inner scheme for {bad}, got {err:?}"
+            );
+        }
     }
 }

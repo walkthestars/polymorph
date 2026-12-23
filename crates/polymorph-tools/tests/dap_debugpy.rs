@@ -86,6 +86,7 @@ async fn debugpy_launch_stops_evaluates_and_disconnects() {
         args: vec!["-m".to_string(), "debugpy.adapter".to_string()],
         env: vec![("PYTHONPATH".to_string(), libs)],
         workdir: None,
+        allow_tcp_attach: false,
     })
     .await
     .unwrap();

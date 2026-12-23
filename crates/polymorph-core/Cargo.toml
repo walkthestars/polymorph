@@ -19,7 +19,19 @@ rusqlite.workspace = true
 tokio-rusqlite.workspace = true
 rusqlite_migration.workspace = true
 uuid.workspace = true
-polymorph-tasks = { version = "1.0.0", path = "../polymorph-tasks" }
+sha2.workspace = true
+fs2.workspace = true
+globset.workspace = true
+toml.workspace = true
+jiff.workspace = true
+url.workspace = true
+polymorph-tasks = { version = "1.2.0", path = "../polymorph-tasks" }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

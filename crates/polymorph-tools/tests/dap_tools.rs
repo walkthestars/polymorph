@@ -70,6 +70,7 @@ async fn debugpy_registry(d: &tempfile::TempDir) -> Option<polymorph_tools::Regi
             args: vec!["-m".to_string(), "debugpy.adapter".to_string()],
             env: vec![("PYTHONPATH".to_string(), libs)],
             workdir: None,
+            allow_tcp_attach: false,
         },
     )
     .await
@@ -286,6 +287,7 @@ async fn dap_tools_dlv_flow_through_table() {
             args: vec![],
             env: vec![],
             workdir: None,
+            allow_tcp_attach: true,
         },
     )
     .await

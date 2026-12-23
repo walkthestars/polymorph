@@ -6,7 +6,8 @@
 //! scripted fakes here, Bus + LLM bindings in the `binding` module.
 
 use async_trait::async_trait;
-use polymorph_core::{Finding, LoopConfig, Role, Verdict};
+use polymorph_core::{CostSource, Finding, LoopConfig, ModelPricing, Role, TokenUsage, Verdict};
+use std::collections::BTreeMap;
 
 use crate::converge::{FindingId, Tracker};
 
@@ -88,11 +89,31 @@ impl std::error::Error for ReviewerError {}
 #[async_trait]
 pub trait Reviewer: Send + Sync {
     async fn review(&self, input: ReviewerInput) -> Result<Verdict, ReviewerError>;
+
+    /// Return token usage from the most recent [`Reviewer::review`] call, if tracked.
+    fn take_last_usage(&self) -> Option<TokenUsage> {
+        None
+    }
+
+    /// Whether the most recent reviewer usage was estimated rather than provider-reported.
+    fn last_usage_estimated(&self) -> bool {
+        false
+    }
 }
 
 #[async_trait]
 pub trait Executor: Send + Sync {
     async fn execute(&self, input: ExecutorInput) -> anyhow::Result<String>;
+
+    /// Return token usage from the most recent [`Executor::execute`] call, if tracked.
+    fn take_last_usage(&self) -> Option<TokenUsage> {
+        None
+    }
+
+    /// Whether the most recent executor usage was estimated rather than provider-reported.
+    fn last_usage_estimated(&self) -> bool {
+        false
+    }
 }
 
 /// Why the loop escalated. Priority: Survivor > final-round-invalid > MaxIterations (plan-review
@@ -128,6 +149,12 @@ pub struct RoundRecord {
     /// [`ReviewerError::Invalid`] detail): `Some` exactly for
     /// [`RoundVerdict::Invalid`] rounds, so their reports can say why.
     pub invalid: Option<String>,
+    /// Token usage accumulated across reviewer calls in this round, when reported.
+    pub review_usage: Option<TokenUsage>,
+    /// Token usage accumulated across executor calls in this round, when reported.
+    pub fix_usage: Option<TokenUsage>,
+    /// Whether any token counts in this round were estimated rather than provider-reported.
+    pub tokens_estimated: bool,
 }
 
 /// Which harness seed answered round 1: `Create` — the artifact path(s) are missing, so the work is
@@ -197,6 +224,28 @@ pub enum RoundVerdict {
     Invalid,
 }
 
+/// Receipt-ready summary of token usage and integer-microdollar cost for a loop run.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UsageReceiptSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TokenUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_tokens: Option<u64>,
+    pub tokens_estimated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_cost_micros: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_cost_usd_display: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_source: Option<CostSource>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_role: BTreeMap<String, TokenUsage>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoopReport {
     pub outcome: Outcome,
@@ -204,6 +253,183 @@ pub struct LoopReport {
     pub rounds_log: Vec<RoundRecord>,
     /// Findings that blocked convergence (survivor / cap rounds), else empty.
     pub surviving: Vec<Finding>,
+    /// Total token usage accumulated across all rounds, when any turn reported usage.
+    pub usage: Option<TokenUsage>,
+    /// Token usage accumulated by role key (`"review"`, `"fix"`).
+    pub by_role: BTreeMap<String, TokenUsage>,
+    /// Whether any token counts in `usage` were estimated rather than provider-reported.
+    pub tokens_estimated: bool,
+}
+
+impl LoopReport {
+    fn resolve_cost(
+        &self,
+        pricing: Option<&ModelPricing>,
+        cost_source: Option<CostSource>,
+    ) -> (Option<u64>, Option<String>, Option<CostSource>) {
+        match cost_source {
+            Some(CostSource::LocalZero) => (
+                Some(0),
+                Some(polymorph_core::format_usd_display(0)),
+                Some(CostSource::LocalZero),
+            ),
+            Some(CostSource::Unpriced) => (None, None, Some(CostSource::Unpriced)),
+            _ => match (self.usage, pricing) {
+                (Some(usage), Some(p)) => match p.estimate_cost_micros(&usage) {
+                    Some(micros) => (
+                        Some(micros),
+                        Some(polymorph_core::format_usd_display(micros)),
+                        cost_source.or(Some(CostSource::Catalog)),
+                    ),
+                    None => (None, None, Some(CostSource::Unpriced)),
+                },
+                _ => (None, None, cost_source),
+            },
+        }
+    }
+
+    /// Build a [`polymorph_drive::DriveEvent::Budget`] from this report's
+    /// accumulated usage and optional integer-microdollar pricing.
+    pub fn budget_event(
+        &self,
+        rounds_max: usize,
+        tools_used: usize,
+        tools_max: usize,
+        pricing: Option<&ModelPricing>,
+        cost_source: Option<CostSource>,
+    ) -> polymorph_drive::DriveEvent {
+        let rounds_used = self.rounds_log.len();
+        let (micros, display, resolved_source) = self.resolve_cost(pricing, cost_source);
+        match self.usage {
+            Some(usage) => polymorph_drive::DriveEvent::budget_with_usage(
+                rounds_used,
+                rounds_max,
+                tools_used,
+                tools_max,
+                usage,
+                Some(self.tokens_estimated),
+                micros,
+                display,
+                resolved_source,
+                self.by_role.clone(),
+            ),
+            None => polymorph_drive::DriveEvent::Budget {
+                rounds_used,
+                rounds_max,
+                tools_used,
+                tools_max,
+                prompt_tokens: None,
+                completion_tokens: None,
+                total_tokens: None,
+                tokens_estimated: self.tokens_estimated.then_some(true),
+                estimated_cost_micros: micros,
+                estimated_cost_usd_display: display,
+                cost_source: resolved_source,
+                by_role: self.by_role.clone(),
+            },
+        }
+    }
+
+    /// Build a receipt-ready usage and cost summary for this report.
+    pub fn usage_receipt_summary(
+        &self,
+        pricing: Option<&ModelPricing>,
+        cost_source: Option<CostSource>,
+    ) -> UsageReceiptSummary {
+        let (micros, display, resolved_source) = self.resolve_cost(pricing, cost_source);
+        UsageReceiptSummary {
+            usage: self.usage,
+            prompt_tokens: self.usage.map(|u| u.prompt),
+            completion_tokens: self.usage.map(|u| u.completion),
+            total_tokens: self.usage.map(|u| u.total()),
+            tokens_estimated: self.tokens_estimated,
+            estimated_cost_micros: micros,
+            estimated_cost_usd_display: display,
+            cost_source: resolved_source,
+            by_role: self.by_role.clone(),
+        }
+    }
+}
+
+tokio::task_local! {
+    static TURN_USAGE_SLOT: std::cell::RefCell<Option<TokenUsage>>;
+    static REVIEW_SECTIONS_SLOT: std::cell::RefCell<Option<(String, crate::binding::ReviewSections)>>;
+}
+
+/// Record token usage from a reviewer or executor invocation into the active
+/// [`run_loop_seeded`] call, if one is running in this task.
+pub(crate) fn record_turn_usage(usage: Option<TokenUsage>) {
+    if let Some(u) = usage {
+        let _ = TURN_USAGE_SLOT.try_with(|slot| {
+            let mut cur = slot.borrow_mut();
+            *cur = Some(cur.map_or(u, |acc| acc.saturating_add(u)));
+        });
+    }
+}
+
+/// Record structured review brief sections produced by `BusExecutor` for the
+/// exact `scored` artifact string it returned.
+pub(crate) fn set_pending_review_sections(scored: &str, sections: crate::binding::ReviewSections) {
+    let _ = REVIEW_SECTIONS_SLOT.try_with(|slot| {
+        *slot.borrow_mut() = Some((scored.to_string(), sections));
+    });
+}
+
+/// Look up structured review brief sections matching `artifact` verbatim,
+/// returning `None` for any non-matching or externally supplied artifact text.
+pub(crate) fn get_pending_review_sections(
+    artifact: &str,
+) -> Option<crate::binding::ReviewSections> {
+    REVIEW_SECTIONS_SLOT
+        .try_with(|slot| {
+            let guard = slot.borrow();
+            match guard.as_ref() {
+                Some((key, sections)) if key == artifact => Some(sections.clone()),
+                _ => None,
+            }
+        })
+        .ok()
+        .flatten()
+}
+
+pub(crate) fn clear_pending_review_sections() {
+    let _ = REVIEW_SECTIONS_SLOT.try_with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+}
+
+pub(crate) async fn capture_turn_usage<F, T>(fut: F) -> (T, Option<TokenUsage>)
+where
+    F: std::future::Future<Output = T>,
+{
+    TURN_USAGE_SLOT
+        .scope(std::cell::RefCell::new(None), async move {
+            let out = fut.await;
+            let usage = TURN_USAGE_SLOT.with(|slot| *slot.borrow());
+            (out, usage)
+        })
+        .await
+}
+
+fn merge_usage(a: Option<TokenUsage>, b: Option<TokenUsage>) -> Option<TokenUsage> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.saturating_add(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+fn record_role_usage(report: &mut LoopReport, role: &str, usage: Option<TokenUsage>) {
+    let Some(u) = usage else {
+        return;
+    };
+    report.usage = Some(report.usage.map_or(u, |acc| acc.saturating_add(u)));
+    report
+        .by_role
+        .entry(role.to_string())
+        .and_modify(|acc| acc.saturating_add_assign(u))
+        .or_insert(u);
 }
 
 /// Drive reviewer→executor rounds until pass or escalation.
@@ -237,6 +463,25 @@ pub async fn run_loop_seeded<R: Reviewer, E: Executor>(
     executor: &E,
     seed: Option<RoundSeed>,
 ) -> LoopReport {
+    REVIEW_SECTIONS_SLOT
+        .scope(std::cell::RefCell::new(None), async move {
+            run_loop_seeded_inner(cfg, goal, criteria, initial, mode, reviewer, executor, seed)
+                .await
+        })
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_loop_seeded_inner<R: Reviewer, E: Executor>(
+    cfg: &LoopConfig,
+    goal: &str,
+    criteria: &str,
+    initial: &str,
+    mode: LoopMode,
+    reviewer: &R,
+    executor: &E,
+    seed: Option<RoundSeed>,
+) -> LoopReport {
     let mut seed = seed.filter(|s| !s.findings.is_empty());
     let mut report = LoopReport {
         outcome: Outcome::Escalated {
@@ -245,6 +490,9 @@ pub async fn run_loop_seeded<R: Reviewer, E: Executor>(
         },
         rounds_log: Vec::new(),
         surviving: Vec::new(),
+        usage: None,
+        by_role: BTreeMap::new(),
+        tokens_estimated: false,
     };
     if cfg.max_iterations == 0 {
         return report; // reviewer never consulted.
@@ -262,12 +510,16 @@ pub async fn run_loop_seeded<R: Reviewer, E: Executor>(
         // The seed answers round 1 only (taken once); every later round,
         // and every unseeded loop, asks the reviewer.
         let synthesized = seed.as_ref().map(|s| s.kind);
-        let reviewed = match seed.take() {
-            Some(s) => Ok(Verdict {
-                verdict: polymorph_core::VerdictKind::Fail,
-                findings: s.findings,
-                confidence: 1.0,
-            }),
+        let (reviewed, review_usage, review_estimated) = match seed.take() {
+            Some(s) => (
+                Ok(Verdict {
+                    verdict: polymorph_core::VerdictKind::Fail,
+                    findings: s.findings,
+                    confidence: 1.0,
+                }),
+                None,
+                false,
+            ),
             None => {
                 let input = ReviewerInput {
                     goal: goal.to_string(),
@@ -275,9 +527,14 @@ pub async fn run_loop_seeded<R: Reviewer, E: Executor>(
                     artifact: artifact.clone(),
                     mode,
                 };
-                reviewer.review(input).await
+                let (res, slot_u) = capture_turn_usage(reviewer.review(input)).await;
+                let u = merge_usage(slot_u, reviewer.take_last_usage());
+                let est = reviewer.last_usage_estimated();
+                (res, u, est)
             }
         };
+        record_role_usage(&mut report, "review", review_usage);
+        report.tokens_estimated |= review_estimated;
         match reviewed {
             Err(ReviewerError::Invalid(detail)) => {
                 report.rounds_log.push(RoundRecord {
@@ -287,6 +544,9 @@ pub async fn run_loop_seeded<R: Reviewer, E: Executor>(
                     issues: Vec::new(),
                     synthesized: None,
                     invalid: Some(detail.clone()),
+                    review_usage,
+                    fix_usage: None,
+                    tokens_estimated: review_estimated,
                 });
                 if round >= cfg.max_iterations {
                     report.surviving = last_findings.clone();
@@ -319,6 +579,9 @@ pub async fn run_loop_seeded<R: Reviewer, E: Executor>(
                             issues: finding_issues(&verdict.findings),
                             synthesized,
                             invalid: None,
+                            review_usage,
+                            fix_usage: None,
+                            tokens_estimated: review_estimated,
                         });
                         report.surviving = vec![f.clone()];
                         report.outcome = Outcome::Escalated {
@@ -340,19 +603,14 @@ pub async fn run_loop_seeded<R: Reviewer, E: Executor>(
                             issues: finding_issues(&verdict.findings),
                             synthesized,
                             invalid: None,
+                            review_usage,
+                            fix_usage: None,
+                            tokens_estimated: review_estimated,
                         });
                         report.outcome = Outcome::Passed { rounds: round };
                         return report;
                     }
                     crate::ObserveOutcome::Continue => {
-                        report.rounds_log.push(RoundRecord {
-                            round,
-                            verdict: RoundVerdict::Fail,
-                            findings: n,
-                            issues: finding_issues(&verdict.findings),
-                            synthesized,
-                            invalid: None,
-                        });
                         let exec_input = ExecutorInput {
                             goal: goal.to_string(),
                             criteria: criteria.to_string(),
@@ -360,7 +618,25 @@ pub async fn run_loop_seeded<R: Reviewer, E: Executor>(
                             findings: verdict.findings.clone(),
                             mode,
                         };
-                        match executor.execute(exec_input).await {
+                        clear_pending_review_sections();
+                        let (exec_res, slot_u) =
+                            capture_turn_usage(executor.execute(exec_input)).await;
+                        let fix_usage = merge_usage(slot_u, executor.take_last_usage());
+                        let fix_estimated = executor.last_usage_estimated();
+                        record_role_usage(&mut report, "fix", fix_usage);
+                        report.tokens_estimated |= fix_estimated;
+                        report.rounds_log.push(RoundRecord {
+                            round,
+                            verdict: RoundVerdict::Fail,
+                            findings: n,
+                            issues: finding_issues(&verdict.findings),
+                            synthesized,
+                            invalid: None,
+                            review_usage,
+                            fix_usage,
+                            tokens_estimated: review_estimated || fix_estimated,
+                        });
+                        match exec_res {
                             Ok(next) => artifact = next,
                             Err(e) => {
                                 report.outcome = Outcome::Escalated {
@@ -379,6 +655,9 @@ pub async fn run_loop_seeded<R: Reviewer, E: Executor>(
                             issues: finding_issues(&verdict.findings),
                             synthesized,
                             invalid: None,
+                            review_usage,
+                            fix_usage: None,
+                            tokens_estimated: review_estimated,
                         });
                         report.surviving = vec![f.clone()];
                         report.outcome = Outcome::Escalated {
@@ -395,6 +674,9 @@ pub async fn run_loop_seeded<R: Reviewer, E: Executor>(
                             issues: finding_issues(&verdict.findings),
                             synthesized,
                             invalid: None,
+                            review_usage,
+                            fix_usage: None,
+                            tokens_estimated: review_estimated,
                         });
                         report.surviving = verdict.findings.clone();
                         report.outcome = Outcome::Escalated {

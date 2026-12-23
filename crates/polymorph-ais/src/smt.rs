@@ -2,7 +2,7 @@
 //!
 //! One [`Query`] is one self-contained SMT-LIB2 script. The script is the whole
 //! trust chain: declarations, assumptions, the negated goal, a `check-sat`, and
-//! — when the query may be satisfiable — `get-value` probes so a counterexample
+//! (when the query may be satisfiable) `get-value` probes so a counterexample
 //! comes back as structured data instead of solver prose.
 
 use std::collections::BTreeMap;

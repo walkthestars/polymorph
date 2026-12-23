@@ -35,18 +35,20 @@ pub struct DapSpec {
     /// without this they land in the harness cwd).
     /// `None` inherits (debugpy/codelldb need none — absolute paths).
     pub workdir: Option<std::path::PathBuf>,
+    /// Explicit opt-in required to allow loopback TCP port discovery/attach.
+    /// Defaults to `false`.
+    pub allow_tcp_attach: bool,
 }
 
 impl DapSpec {
     fn command(&self) -> tokio::process::Command {
         let mut c = tokio::process::Command::new(&self.cmd);
+        polymorph_core::env_scrub::apply_default_tokio(&mut c);
         c.args(&self.args);
         c.envs(self.env.iter().map(|(k, v)| (k, v)));
         if let Some(dir) = &self.workdir {
             c.current_dir(dir);
         }
-        // A dropped client must not strand an adapter: kill on drop covers
-        // hung processes (the `exec.rs` / `LspSpec::command` precedent).
         c.kill_on_drop(true);
         c
     }
@@ -66,7 +68,7 @@ pub struct DapConn<R, W> {
     events: Vec<serde_json::Value>,
     /// Responses for OTHER outstanding requests, keyed by `request_seq`. The
     /// launch→configurationDone lifecycle overlaps two requests by protocol design (debugpy holds
-    /// the `launch` response until configured), so awaiting one call must park — never refuse —
+    /// the `launch` response until configured), so awaiting one call must park rather than refuse
     /// strangers.
     pending: std::collections::BTreeMap<u64, serde_json::Value>,
 }
@@ -357,24 +359,25 @@ where
 #[derive(Debug)]
 pub struct DapClient {
     child: tokio::process::Child,
+    tree_guard: polymorph_core::proc_tree::ProcessTreeGuard,
     conn: DapConn<tokio::io::BufReader<tokio::process::ChildStdout>, tokio::process::ChildStdin>,
 }
 
 impl DapClient {
-    /// Spawn the adapter child (piped stdio; stderr nulled so a chatty
-    /// adapter can never pollute the terminal or the ledger).
+    /// Spawn the adapter child (scrubbed env, process tree guard, piped stdio;
+    /// stderr nulled so a chatty adapter can never pollute the terminal or ledger).
     pub async fn spawn(spec: &DapSpec) -> anyhow::Result<Self> {
-        let mut child = spec
-            .command()
-            .stdin(std::process::Stdio::piped())
+        let mut cmd = spec.command();
+        cmd.stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
+            .stderr(std::process::Stdio::null());
+        let (mut child, tree_guard) = polymorph_core::proc_tree::spawn_tokio_in_tree(&mut cmd)
             .with_context(|| format!("dap spawn {} {:?}", spec.cmd, spec.args))?;
         let stdin = child.stdin.take().context("dap stdin not piped")?;
         let stdout = child.stdout.take().context("dap stdout not piped")?;
         Ok(Self {
             child,
+            tree_guard,
             conn: DapConn {
                 reader: tokio::io::BufReader::new(stdout),
                 writer: stdin,
@@ -496,8 +499,10 @@ impl DapClient {
     /// never fail the caller — `kill_on_drop` is the final backstop).
     async fn teardown(&mut self) {
         self.next_seq_disconnect().await;
+        let _ = self.tree_guard.kill_tree();
         let _ = self.child.kill().await;
-        let _ = self.child.wait().await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), self.child.wait()).await;
+        self.tree_guard.disarm();
     }
 
     /// Best-effort disconnect request without reading the response.
@@ -524,6 +529,7 @@ impl DapClient {
 /// [`DapClient`] (kill + reap).
 pub struct DapTcpClient {
     child: tokio::process::Child,
+    tree_guard: polymorph_core::proc_tree::ProcessTreeGuard,
     conn: DapConn<
         tokio::io::BufReader<tokio::net::tcp::OwnedReadHalf>,
         tokio::net::tcp::OwnedWriteHalf,
@@ -535,24 +541,27 @@ impl DapTcpClient {
     /// retries (the adapter bind races process start — poll, never
     /// assume). Stderr/stdout disposition is the caller's (pass piped
     /// handles when port discovery needs them; else null).
+    /// Refuses unless `spec.allow_tcp_attach` is explicitly set to `true` by
+    /// trusted configuration.
     pub async fn connect(
         spec: &DapSpec,
         addr: std::net::SocketAddr,
         env_extra: &[(String, String)],
     ) -> anyhow::Result<Self> {
+        if !spec.allow_tcp_attach {
+            anyhow::bail!(
+                "dap tcp attach refused: `allow_tcp_attach` is disabled by default (enable only in trusted config)"
+            );
+        }
         let mut cmd = spec.command();
         cmd.envs(env_extra.iter().map(|(k, v)| (k, v)));
-        let mut child = cmd
-            .stdin(std::process::Stdio::null())
+        cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
+            .stderr(std::process::Stdio::piped());
+        let (mut child, tree_guard) = polymorph_core::proc_tree::spawn_tokio_in_tree(&mut cmd)
             .with_context(|| format!("dap tcp spawn {} {:?}", spec.cmd, spec.args))?;
         let stdout = child.stdout.take().context("dap tcp stdout not piped")?;
         let stderr = child.stderr.take().context("dap tcp stderr not piped")?;
-        // Drain both pipes in the background: a chatty adapter must never
-        // block on full buffers while we poll-connect (detached on drop —
-        // the child keeps running piped; kill + EOF end the task).
         let drain = |mut r: tokio::process::ChildStdout, mut e: tokio::process::ChildStderr| async move {
             use tokio::io::AsyncReadExt;
             let mut rb = vec![0u8; 8192];
@@ -565,25 +574,29 @@ impl DapTcpClient {
             }
         };
         let _drainer = tokio::spawn(drain(stdout, stderr));
-        Self::wrap_connected(child, addr).await
+        Self::wrap_connected(child, tree_guard, addr).await
     }
 
     /// Spawn `spec` (expected to print its listening address, e.g.
-    /// `dlv dap -l 127.0.0.1:0`) and connect to the DISCOVERED port:
-    /// stderr lines are scanned with [`parse_listening_port`] (first
-    /// match wins, 30 s ceiling), then [`Self::connect`]'s retry loop
-    /// takes over. stdout drains in the background throughout.
+    /// `dlv dap -l 127.0.0.1:0`) and connect to the DISCOVERED port.
+    ///
+    /// Refuses unless `spec.allow_tcp_attach` is explicitly set to `true` by
+    /// trusted configuration.
     pub async fn connect_discovered(
         spec: &DapSpec,
         env_extra: &[(String, String)],
     ) -> anyhow::Result<Self> {
+        if !spec.allow_tcp_attach {
+            anyhow::bail!(
+                "dap tcp discovery refused: `allow_tcp_attach` is disabled by default (enable only in trusted config)"
+            );
+        }
         let mut cmd = spec.command();
         cmd.envs(env_extra.iter().map(|(k, v)| (k, v)));
-        let mut child = cmd
-            .stdin(std::process::Stdio::null())
+        cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
+            .stderr(std::process::Stdio::piped());
+        let (mut child, tree_guard) = polymorph_core::proc_tree::spawn_tokio_in_tree(&mut cmd)
             .with_context(|| format!("dap tcp spawn {} {:?}", spec.cmd, spec.args))?;
         let stdout = child.stdout.take().context("dap tcp stdout not piped")?;
         let stderr = child.stderr.take().context("dap tcp stderr not piped")?;
@@ -593,10 +606,6 @@ impl DapTcpClient {
             let mut err_lines = BufReader::new(stderr).lines();
             let mut found = None;
             let start = std::time::Instant::now();
-            // Adapters disagree which pipe carries the address (dlv: stdout `DAP server listening
-            // at:`; others: stderr) — scan BOTH, first match wins. EOF on either pipe breaks the
-            // scan: a healthy adapter holds both pipes open through startup, so EOF here means a
-            // dying adapter — the no-port bail below names it.
             while start.elapsed() < DAP_TIMEOUT {
                 let remaining = DAP_TIMEOUT
                     .checked_sub(start.elapsed())
@@ -618,9 +627,6 @@ impl DapTcpClient {
                     break;
                 }
             }
-            // Keep draining both pipes after the scan: dropping either
-            // would close it and SIGPIPE-kill a logging adapter mid-run
-            // (unwrap both line-readers back to raw handles first).
             let mut stdout = out_lines.into_inner().into_inner();
             let mut stderr = err_lines.into_inner().into_inner();
             tokio::spawn(async move {
@@ -637,18 +643,19 @@ impl DapTcpClient {
             found
         };
         let Some(port) = port else {
+            let _ = tree_guard.kill_tree();
             let _ = child.kill().await;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await;
+            tree_guard.disarm();
             anyhow::bail!("dap adapter printed no listening port in 30 s");
         };
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-        Self::wrap_connected(child, addr).await
+        Self::wrap_connected(child, tree_guard, addr).await
     }
 
-    /// Retry-connect to `addr` for a live `child`, then wrap the stream.
-    /// Shared tail of [`Self::connect`] and [`Self::connect_discovered`]
-    /// (the adapter bind races process start — poll, never assume).
     async fn wrap_connected(
         mut child: tokio::process::Child,
+        tree_guard: polymorph_core::proc_tree::ProcessTreeGuard,
         addr: std::net::SocketAddr,
     ) -> anyhow::Result<Self> {
         let deadline = std::time::Instant::now() + DAP_TIMEOUT;
@@ -657,7 +664,12 @@ impl DapTcpClient {
                 Ok(s) => break s,
                 Err(e) => {
                     if std::time::Instant::now() >= deadline {
+                        let _ = tree_guard.kill_tree();
                         let _ = child.kill().await;
+                        let _ =
+                            tokio::time::timeout(std::time::Duration::from_secs(2), child.wait())
+                                .await;
+                        tree_guard.disarm();
                         anyhow::bail!("dap tcp connect {addr} failed: {e:#}");
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -667,6 +679,7 @@ impl DapTcpClient {
         let (rh, wh) = stream.into_split();
         Ok(Self {
             child,
+            tree_guard,
             conn: DapConn {
                 reader: tokio::io::BufReader::new(rh),
                 writer: wh,
@@ -677,15 +690,11 @@ impl DapTcpClient {
         })
     }
 
-    /// Tear down: best-effort `disconnect` (no read — see
-    /// [`DapClient::disconnect`]), then reap the child.
     pub async fn disconnect(mut self) -> anyhow::Result<()> {
         self.teardown().await;
         Ok(())
     }
 
-    /// Best-effort teardown shared by [`Self::disconnect`] and the
-    /// `DapSession::shutdown` trait path (see `DapClient::teardown`).
     async fn teardown(&mut self) {
         let seq = {
             self.conn.next_seq += 1;
@@ -699,8 +708,10 @@ impl DapTcpClient {
         }));
         let write = self.conn.writer.write_all(&frame);
         let _ = tokio::time::timeout(DAP_TIMEOUT, write).await;
+        let _ = self.tree_guard.kill_tree();
         let _ = self.child.kill().await;
-        let _ = self.child.wait().await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), self.child.wait()).await;
+        self.tree_guard.disarm();
     }
 }
 
@@ -759,7 +770,7 @@ impl DapTcpClient {
 }
 
 /// Uniform session surface over stdio ([`DapClient`]) and TCP ([`DapTcpClient`]) sessions: the
-/// matrix driver — and later the debugger tool surface — writes ONE flow against this trait instead of per-
+/// matrix driver and debugger tool surface share one flow against this trait instead of per-
 /// transport copies. Lifecycles, not transports.
 #[async_trait::async_trait]
 pub trait DapSession: Send {
@@ -1053,6 +1064,7 @@ pub fn validate_entry(
             args: entry.args.clone(),
             env: Vec::new(),
             workdir: None,
+            allow_tcp_attach: entry.allow_tcp_attach,
         },
     ))
 }
@@ -1306,8 +1318,7 @@ mod tests {
     async fn unmatched_response_parks_for_its_awaiter() {
         // Overlapped lifecycles (launch held past configurationDone) make
         // out-of-order responses PROTOCOL-NORMAL: the stranger parks in
-        // the pending map and our response still resolves (the old fail-loud arm could
-        // not drive a session).
+        // the pending map and the pending response still resolves cleanly.
         let (mut conn, mut peer_rx, mut peer_tx) = loopback();
         let drive = async move {
             let _ = peer_read(&mut peer_rx).await;
@@ -1362,8 +1373,8 @@ mod tests {
 
     #[tokio::test]
     async fn response_without_request_seq_fails_loud() {
-        // Audit-found hole: a response that pairs with NOTHING must fail naming the frame — parking
-        // it would rot in the pending map and poison later lifecycles silently.
+        // An unpaired response must fail naming the frame instead of parking indefinitely
+        // in the pending map and poisoning later lifecycles silently.
         let (mut conn, mut peer_rx, mut peer_tx) = loopback();
         let drive = async move {
             let _ = peer_read(&mut peer_rx).await;
@@ -1383,7 +1394,7 @@ mod tests {
 
     #[tokio::test]
     async fn eof_is_a_named_error_not_a_stall() {
-        // Dropped peer writer, live peer reader: our write still lands
+        // Dropped peer writer, live peer reader: the write still lands
         // (buffered), then the read hits EOF with context — never a hang
         // (the timeout is the backstop, not the mechanism).
         let (mut conn, _peer_rx, peer_tx) = loopback();
@@ -1404,6 +1415,7 @@ mod tests {
             args: vec![],
             env: vec![],
             workdir: None,
+            allow_tcp_attach: false,
         })
         .await
         .unwrap_err()
@@ -1427,6 +1439,7 @@ mod tests {
             args: vec!["-e".to_string(), "setTimeout(()=>{},30000)".to_string()],
             env: vec![],
             workdir: None,
+            allow_tcp_attach: false,
         })
         .await
         .unwrap();
@@ -1659,6 +1672,7 @@ mod tests {
             args: vec![],
             env: vec![],
             workdir: None,
+            allow_tcp_attach: false,
         };
         pool.add_adapter("python", spec.clone()).unwrap();
         assert!(pool.add_adapter("python", spec).is_err());
@@ -1675,6 +1689,7 @@ mod tests {
             cmd: "x".into(),
             args: vec![],
             languages: vec!["python".into()],
+            allow_tcp_attach: false,
         };
         assert!(validate_entry(&ok).is_ok());
         let mut no_id = ok.clone();
@@ -1709,18 +1724,21 @@ mod tests {
             cmd: "x".into(),
             args: vec![],
             languages: vec!["python".into(), "go".into()],
+            allow_tcp_attach: false,
         };
         let bad = DapAdapterEntry {
             id: "".into(),
             cmd: "".into(),
             args: vec![],
             languages: vec![],
+            allow_tcp_attach: false,
         };
         let dup = DapAdapterEntry {
             id: "dbg2".into(),
             cmd: "y".into(),
             args: vec![],
             languages: vec!["python".into()],
+            allow_tcp_attach: false,
         };
         let enrolled = wire_dap_adapters(&r, &[good, bad, dup]).await;
         assert_eq!(enrolled, vec!["python".to_string(), "go".to_string()]);
@@ -1769,11 +1787,65 @@ mod tests {
             args: vec!["-e".to_string(), "setTimeout(()=>{},30000)".to_string()],
             env: vec![],
             workdir: None,
+            allow_tcp_attach: true,
         };
         let mut client = DapTcpClient::connect(&spec, addr, &[]).await.unwrap();
         let caps = client.initialize("probe-tcp").await.unwrap();
         assert_eq!(caps["tcp"], true);
         client.disconnect().await.unwrap();
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dap_tcp_discovery_refused_unless_explicitly_opted_in_by_trusted_config() {
+        let default_spec = DapSpec {
+            cmd: "definitely-not-a-real-dap-binary".to_string(),
+            args: vec![],
+            env: vec![],
+            workdir: None,
+            allow_tcp_attach: false,
+        };
+        let err = match DapTcpClient::connect_discovered(&default_spec, &[]).await {
+            Ok(_) => panic!("expected default tcp discovery to be refused"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("allow_tcp_attach"), "{err}");
+
+        let direct_err =
+            match DapTcpClient::connect(&default_spec, "127.0.0.1:1".parse().unwrap(), &[]).await {
+                Ok(_) => panic!("expected default tcp attach to be refused"),
+                Err(e) => e.to_string(),
+            };
+        assert!(direct_err.contains("allow_tcp_attach"), "{direct_err}");
+
+        // validate_entry leaves allow_tcp_attach disabled by default and propagates explicit opt-in.
+        let entry = polymorph_core::config::DapAdapterEntry {
+            id: "dlv".into(),
+            cmd: "dlv".into(),
+            args: vec![],
+            languages: vec!["go".into()],
+            allow_tcp_attach: false,
+        };
+        let (_, validated_spec) = validate_entry(&entry).unwrap();
+        assert!(!validated_spec.allow_tcp_attach);
+
+        let opted_in_entry = polymorph_core::config::DapAdapterEntry {
+            allow_tcp_attach: true,
+            ..entry
+        };
+        let (_, opted_in_spec) = validate_entry(&opted_in_entry).unwrap();
+        assert!(opted_in_spec.allow_tcp_attach);
+
+        // When explicitly opted in by trusted config, discovery proceeds past the guard
+        // (failing at spawn for the missing binary rather than policy refusal).
+        let opted_in = DapSpec {
+            allow_tcp_attach: true,
+            ..default_spec
+        };
+        let err = match DapTcpClient::connect_discovered(&opted_in, &[]).await {
+            Ok(_) => panic!("expected missing binary spawn failure"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("dap tcp spawn"), "{err}");
     }
 }

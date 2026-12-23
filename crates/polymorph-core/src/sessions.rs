@@ -205,13 +205,14 @@ fn backup_db(db_path: &Path) -> Result<PathBuf, StoreError> {
         }
         backup_dir = parent.join(format!("backup-{ts}-{n}"));
     }
-    std::fs::create_dir_all(&backup_dir).map_err(StoreError::sql)?;
+    crate::repo_lock::ensure_private_dir(&backup_dir).map_err(StoreError::sql)?;
     let dest = backup_dir.join(
         db_path
             .file_name()
             .unwrap_or_else(|| std::ffi::OsStr::new("sessions.db")),
     );
     std::fs::copy(db_path, &dest).map_err(StoreError::sql)?;
+    crate::repo_lock::set_private_file_perms(&dest).map_err(StoreError::sql)?;
     Ok(dest)
 }
 
@@ -248,8 +249,8 @@ impl Store {
         }
 
         // Backup-before-migrate: only when migration will actually run AND a
-        // file existed BEFORE we opened (fresh creates have nothing to lose).
-        // NOTE: `existed` is captured pre-open because our own WAL pragma
+        // file existed BEFORE open (fresh creates have nothing to lose).
+        // NOTE: `existed` is captured pre-open because the WAL pragma
         // materializes the file — checking here would always be true.
         if found < SCHEMA_VERSION {
             if let Some(p) = db_path {
@@ -269,17 +270,27 @@ impl Store {
     /// Open (creating parents). Runs backup + migrations as above.
     pub async fn open(db_path: &Path) -> Result<Self, StoreError> {
         if let Some(parent) = db_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(StoreError::sql)?;
-            }
+            crate::repo_lock::ensure_parent_dir_safely(parent).map_err(StoreError::sql)?;
         }
-        // Existence BEFORE open: SQLite (and our WAL pragma) materializes the
+        // Existence BEFORE open: SQLite (and the WAL pragma) materializes the
         // file, so this flag is the only honest fresh-create signal.
         let existed = db_path.exists();
         let conn = tokio_rusqlite::Connection::open(db_path)
             .await
             .map_err(|e| StoreError::Sqlite(e.to_string()))?;
-        Self::open_conn(conn, Some(db_path), existed).await
+        let store = Self::open_conn(conn, Some(db_path), existed).await?;
+        if db_path.exists() {
+            crate::repo_lock::set_private_file_perms(db_path).map_err(StoreError::sql)?;
+        }
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = db_path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            let sidecar_path = PathBuf::from(sidecar);
+            if sidecar_path.exists() {
+                let _ = crate::repo_lock::set_private_file_perms(&sidecar_path);
+            }
+        }
+        Ok(store)
     }
 
     /// In-memory store for tests (no backup: nothing on disk to lose).
@@ -1217,5 +1228,46 @@ mod tests {
             hist[1].circuit_log.as_deref(),
             Some("[Stage 1: Plan]\n[Stage 2: Act]")
         );
+    }
+
+    #[tokio::test]
+    async fn open_and_backup_enforce_private_state_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join(".polymorph");
+        let db_path = state_dir.join("sessions.db");
+
+        let store = Store::open(&db_path).await.unwrap();
+        let sess = store.create_session("perms-check").await.unwrap();
+        assert_eq!(sess.title, "perms-check");
+        assert!(db_path.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(&state_dir).unwrap().permissions().mode();
+            let file_mode = std::fs::metadata(&db_path).unwrap().permissions().mode();
+            assert_eq!(dir_mode & 0o777, 0o700);
+            assert_eq!(file_mode & 0o777, 0o600);
+        }
+
+        let backup_file = backup_db(&db_path).unwrap();
+        assert!(backup_file.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let backup_dir_mode = std::fs::metadata(backup_file.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode();
+            let backup_file_mode = std::fs::metadata(&backup_file)
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(backup_dir_mode & 0o777, 0o700);
+            assert_eq!(backup_file_mode & 0o777, 0o600);
+        }
+
+        store.close().await.unwrap();
     }
 }

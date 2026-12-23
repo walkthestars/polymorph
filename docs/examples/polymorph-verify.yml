@@ -1,0 +1,109 @@
+name: Polymorph Verify
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write
+  pull-requests: read
+
+env:
+  POLYMORPH_VERSION: "v1.2.0"
+
+jobs:
+  verify:
+    name: Verified Drive & Evidence
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Polymorph
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -fsSL \
+            "https://github.com/walkthestars/polymorph/releases/download/${POLYMORPH_VERSION}/polymorph-swe-installer.sh" \
+            | sh
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Run verified drive
+        id: drive
+        continue-on-error: true
+        shell: bash
+        env:
+          # Optional: configure your LLM provider API key and optional Ed25519 signing key material
+          # (PKCS#8 PEM or hex/base64 32-byte key). When unset/empty, --signing-key is omitted and
+          # the DSSE envelope is emitted unsigned with an UNSIGNED warning.
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          SIGNING_KEY_MATERIAL: ${{ secrets.POLYMORPH_LEDGER_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p .polymorph
+          diff_base="HEAD~1"
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            diff_base="origin/${{ github.base_ref }}"
+          fi
+          signing_args=()
+          if [ -n "${SIGNING_KEY_MATERIAL:-}" ]; then
+            KEY_FILE="$(mktemp)"
+            chmod 600 "$KEY_FILE"
+            trap 'rm -f "$KEY_FILE"' EXIT
+            printf '%s' "$SIGNING_KEY_MATERIAL" > "$KEY_FILE"
+            signing_args+=(--signing-key "$KEY_FILE")
+          fi
+          polymorph review drive \
+            --goal "Verify pull request changes satisfy acceptance criteria and checks" \
+            --diff "$diff_base" \
+            --tools \
+            --edit-format auto \
+            --protect-tests \
+            --events-json .polymorph/events.json \
+            --ledger .polymorph/ledger.jsonl \
+            --receipt-out .polymorph/receipt.json \
+            --sarif-out .polymorph/polymorph.sarif \
+            --attest-out .polymorph/attestation.dsse.json \
+            ${signing_args[@]+"${signing_args[@]}"}
+
+      - name: Export HTML trace and Markdown report
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f .polymorph/ledger.jsonl ]; then
+            polymorph trace export \
+              --events .polymorph/ledger.jsonl \
+              --out .polymorph/trace.html
+            polymorph report \
+              --events .polymorph/ledger.jsonl \
+              --format md > .polymorph/report.md
+            cat .polymorph/report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload SARIF results
+        if: always() && hashFiles('.polymorph/polymorph.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: .polymorph/polymorph.sarif
+          category: polymorph
+
+      - name: Upload verification artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: polymorph-evidence
+          if-no-files-found: warn
+          path: |
+            .polymorph/trace.html
+            .polymorph/ledger.jsonl
+            .polymorph/receipt.json
+            .polymorph/attestation.dsse.json
+            .polymorph/report.md
+
+      - name: Fail job if drive did not pass
+        if: steps.drive.outcome == 'failure'
+        run: exit 1

@@ -31,6 +31,7 @@
 
 pub mod backend;
 pub mod bench;
+pub mod cbmc_backend;
 pub mod cert;
 pub mod classify;
 pub mod driver;
@@ -41,12 +42,23 @@ pub mod smt;
 pub mod solver;
 pub mod types;
 pub mod vc;
+pub mod verus_backend;
+pub mod verus_scan;
 
-pub use backend::{Backend, Capabilities};
-pub use cert::{Certificate, RecheckOutcome};
-pub use driver::{run, DriverConfig, DriverOutcome};
+pub use backend::{
+    AdmitError, Backend, BackendCapabilities, BackendDescriptor, BackendRegistry, BackendUnit,
+    Capabilities, CheckResult, Precheck, PreparedUnit, ProofBackend, SmtLib2Backend,
+};
+pub use cbmc_backend::{CbmcBackend, CbmcJsonReport, CbmcPropertyResult, CbmcRerunSpec};
+pub use cert::{
+    ArtifactKind, CertV2Obligation, Certificate, CertificateDoc, CertificateGuards, CertificateV2,
+    CertificateV2Body, ComponentPin, DeductiveMechanism, RecheckOptions, RecheckOutcome,
+    RecheckV2Recipe, ToolchainPin, TrustTier,
+};
+pub use driver::{run, run_with_backend, BackendDriverConfig, DriverConfig, DriverOutcome};
 pub use ir::{Function, Program};
 pub use propose::{
     Feedback, HeuristicProposer, LoopBrief, Proposal, ProposalContext, Proposer, ScriptedProposer,
 };
 pub use types::{FailureClass, Property, PropertyKind, Request, Response, Verdict};
+pub use verus_backend::{VerusBackend, VerusRerunSpec, VERUS_BIN_ENV};

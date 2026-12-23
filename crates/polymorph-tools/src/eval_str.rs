@@ -448,9 +448,9 @@ mod tests {
         }
     }
 
-    // Spike case 1 (permanent): anchored replace, byte-exact.
+    // Anchored replacement must be byte-exact.
     #[test]
-    fn spike_replace_is_byte_exact() {
+    fn anchored_replace_is_byte_exact() {
         let out = "[edit a.txt]\n<<<\nb\n>>>\nB\n";
         let sections = extract_strreplace(out).unwrap();
         assert_eq!(
@@ -464,7 +464,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let rep = score_str_case(
             &str_case(
-                "spike-replace",
+                "anchored-replace",
                 vec![("a.txt", "a\nb\nc\n")],
                 vec![("a.txt", "a\nB\nc\n")],
                 out,
@@ -474,14 +474,14 @@ mod tests {
         assert_eq!(rep.outcome, CaseOutcome::Pass, "{rep:?}");
     }
 
-    // Spike case 2 (permanent): insert via trailing-context anchor.
+    // Anchored insertion via trailing context must be byte-exact.
     #[test]
-    fn spike_anchored_insert_is_byte_exact() {
+    fn anchored_insert_is_byte_exact() {
         let out = "[edit a.txt]\n<<<\nb\nc\n>>>\nb\nc\nbottom\n";
         let d = tempfile::tempdir().unwrap();
         let rep = score_str_case(
             &str_case(
-                "spike-insert",
+                "anchored-insert",
                 vec![("a.txt", "a\nb\nc\n")],
                 vec![("a.txt", "a\nb\nc\nbottom\n")],
                 out,

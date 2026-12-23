@@ -2,7 +2,7 @@
 //!
 //! A REAL child speaks REAL LSP here: `fixtures/lsp_probe_server.py`
 //! (stdlib-only) is spawned through the production `LspClient::spawn`
-//! path — initialize handshake, hover round-trip, shutdown sequence —
+//! path (initialize handshake, hover round-trip, shutdown sequence),
 //! while duplex unit tests covered the framing shape in `lsp.rs`.
 //! Needs a Python 3 interpreter: `PYTHON_BIN`, else `python3`/`python` from
 //! `PATH` probed with `--version` (strict `Python 3` match — the broken

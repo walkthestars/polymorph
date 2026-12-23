@@ -37,33 +37,43 @@ pub use bench::{
     SCOPED_PROFILE,
 };
 pub use binding::{
-    create_job_seed, load_pack, read_attached, render_file_attachments, select_preamble,
-    to_genai_tools, AdvisorNote, AdvisorRunner, AdvisorSeverity, AgenticFixRunner, AgenticTurnFn,
-    AttachedFile, AttachedState, BusExecutor, BusReviewer, FixTurnRunner, HarnessGate,
-    HarnessGateReviewer, LiveAgenticTurn, LlmTarget, LoopMergeConfig, LspGateRunner,
-    PeripheralFiles, ReviewTurnRunner, ToolHistoryBudget, VerifyGateRunner,
+    configure_registry_edit_format, create_job_seed, escape_untrusted_data, fresh_untrusted_nonce,
+    load_pack, load_pack_with_trust, read_attached, render_file_attachments,
+    render_review_brief_with_nonce, render_review_brief_with_sections, select_preamble,
+    select_preamble_for_edit_format, to_genai_tools, wrap_untrusted_data, AdvisorNote,
+    AdvisorRunner, AdvisorSeverity, AgenticFixRunner, AgenticTurnFn, AttachedFile, AttachedState,
+    BusExecutor, BusReviewer, EvidenceItem, FixTurnRunner, HarnessGate, HarnessGateReviewer,
+    LiveAgenticTurn, LlmTarget, LoopMergeConfig, LspGateRunner, PackProvenance, PeripheralFiles,
+    ProtectedPathGateRunner, ReviewSections, ReviewTurnRunner, ToolHistoryBudget, VerifyGateRunner,
     DEFAULT_MAX_BONUS_TOOL_ROUNDS, DEFAULT_TOOL_HISTORY_BUDGET_BYTES,
     DEFAULT_TOOL_HISTORY_KEEP_ROUNDS, MAX_CALLS_PER_TURN, PERIPHERAL_HEADER, TOOLS_PREAMBLE,
-    TOOLS_PREAMBLE_MIN,
+    TOOLS_PREAMBLE_HASHLINE, TOOLS_PREAMBLE_MIN, TOOLS_PREAMBLE_STR_REPLACE,
 };
-pub use command_changes::{ChangeKind, CommandChange, TreeDiff, DEFAULT_COMMAND_CHANGE_MAX_FILES};
+pub use command_changes::{
+    ChangeKind, CommandChange, ProtectedReconcileReport, ProtectedSnapshot, ProtectedViolation,
+    ProtectedViolationKind, TreeDiff, DEFAULT_COMMAND_CHANGE_MAX_FILES,
+    PROTECTED_SNAPSHOT_MAX_FILE_BYTES,
+};
 pub use converge::{FindingId, ObserveOutcome, Tracker};
 pub use plan_drive::{
-    drive_plan, drive_plan_with_writeback, task_words, PlanDriveReport, PlanTaskReport,
+    drive_plan, drive_plan_with_writeback, plan_drive_events, task_words, PlanDriveReport,
+    PlanTaskReport,
 };
 pub use proof_gate::{proof_findings, ProofGate, ProofGateRunner, ProofSummary};
 pub use r#loop::{
     run_loop, run_loop_seeded, EscalateReason, Executor, ExecutorInput, LoopMode, LoopReport,
     Outcome, Reviewer, ReviewerError, ReviewerInput, RoundRecord, RoundSeed, RoundVerdict,
-    SeedKind,
+    SeedKind, UsageReceiptSummary,
 };
 pub use restore::{
-    git_status_lines, OnFail, RestoreLedger, RestoreRefreshRunner, RollbackGuard, RollbackReport,
-    RESTORE_MAX_FILE_BYTES, RESTORE_MAX_TOTAL_BYTES,
+    discard_journal, git_status_lines, has_active_journal, list_active_journals, recover_journal,
+    ActiveRollbackJournal, FileStamp, OnFail, RestoreLedger, RestoreRefreshRunner, RollbackGuard,
+    RollbackReport, ACTIVE_ROLLBACK_REL_DIR, ATTEMPTS_MAX_FILE_BYTES, ATTEMPTS_MAX_RUN_BYTES,
+    RESTORE_MAX_FILE_BYTES, RESTORE_MAX_TOTAL_BYTES, STAMP_SHA256_MAX_BYTES,
 };
 pub use review_tools::{
-    reviewer_gate, reviewer_tool_names, ReviewToolReport, ToolReviewTurnRunner,
-    DEFAULT_REVIEWER_TOOL_ROUNDS,
+    cite_or_drop, reviewer_gate, reviewer_tool_names, CiteOrDropOutcome, ReviewToolReport,
+    ToolReviewTurnRunner, DEFAULT_REVIEWER_TOOL_ROUNDS,
 };
 pub use verdict::{parse_verdict, VerdictError};
 

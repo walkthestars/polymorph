@@ -11,8 +11,11 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-/// The primitive's own version, recorded in every certificate.
+/// The primitive's own version, recorded in every v1 certificate.
 pub const AIS_VERSION: &str = "ais-1.0";
+
+/// The primitive's v2 certificate version string.
+pub const AIS_V2_VERSION: &str = "ais-2.0";
 
 /// The final word of the primitive. Only [`Verdict::Proved`] is a pass, and it
 /// can only be produced by a checker run whose obligations all discharged.
@@ -275,9 +278,6 @@ impl Request {
             if f.path.trim().is_empty() {
                 return Err("every source.files entry needs a non-empty path".into());
             }
-            if f.text.is_none() && f.path.trim().is_empty() {
-                return Err("a file with no inline text needs a readable path".into());
-            }
         }
         if self.backend.name.trim().is_empty() {
             return Err("backend.name must be non-empty".into());
@@ -298,9 +298,8 @@ impl Request {
         if self.property.expr.is_none()
             && matches!(
                 self.property.kind,
-                PropertyKind::Safety | PropertyKind::Refinement | PropertyKind::Postcondition
+                PropertyKind::Safety | PropertyKind::Refinement
             )
-            && self.property.kind != PropertyKind::Postcondition
         {
             return Err(format!(
                 "property.expr is required for kind {:?}",
@@ -483,7 +482,7 @@ pub struct CertificateRef {
     /// Backend name.
     pub checker: String,
     /// Base64 of the certificate payload (the exact SMT-LIB2 queries). The
-    /// full `ais-cert-v1` artifact — body, annotations and re-check recipe —
+    /// full `ais-cert-v1` artifact (body, annotations, and re-check recipe)
     /// is written by `proof run --cert-out`; a reference alone is not enough
     /// to re-check a proof.
     pub blob: String,

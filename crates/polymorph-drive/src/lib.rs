@@ -10,6 +10,10 @@
 //! `polymorph-tui` (`App::apply_drive_event`), which re-exports every item
 //! here unchanged.
 
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
 /// What the operator wants, post-gate (the ask-picker confirms Build;
 /// denial/headless falls back to Chat, fail-closed).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -204,7 +208,7 @@ PLAN: <file> = work through a plan file (only when a .md file is named).\n\
 Reply with ONLY the word, or WORD: argument. No prose, no fences.";
 
 /// One plan row for the tasks pane.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskRow {
     pub id: String,
     pub title: String,
@@ -213,7 +217,7 @@ pub struct TaskRow {
 
 /// One drive-round fact, pre-rendered (backends own content, App owns
 /// chrome — the diff-pane precedent, extended to rounds).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DriveEvent {
     RoundStarted {
         round: usize,
@@ -247,6 +251,22 @@ pub enum DriveEvent {
         rounds_max: usize,
         tools_used: usize,
         tools_max: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        completion_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tokens_estimated: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        estimated_cost_micros: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        estimated_cost_usd_display: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cost_source: Option<polymorph_core::CostSource>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        by_role: BTreeMap<String, polymorph_core::TokenUsage>,
     },
     Halted {
         reason: String,
@@ -270,10 +290,88 @@ pub enum DriveEvent {
         /// Whether the certificate's source bytes are still in the tree at
         /// drive end (a halted drive rolls them back). `None` = no certificate.
         certificate_source_present: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trust_tier: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backend: Option<String>,
     },
     Finished {
         verdict: String,
     },
+}
+
+impl DriveEvent {
+    /// Construct a [`DriveEvent::Budget`] without token or cost metadata.
+    pub fn budget(
+        rounds_used: usize,
+        rounds_max: usize,
+        tools_used: usize,
+        tools_max: usize,
+    ) -> Self {
+        Self::Budget {
+            rounds_used,
+            rounds_max,
+            tools_used,
+            tools_max,
+            prompt_tokens: None,
+            completion_tokens: None,
+            total_tokens: None,
+            tokens_estimated: None,
+            estimated_cost_micros: None,
+            estimated_cost_usd_display: None,
+            cost_source: None,
+            by_role: BTreeMap::new(),
+        }
+    }
+
+    /// Construct a [`DriveEvent::Budget`] populated with token usage and cost metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub fn budget_with_usage(
+        rounds_used: usize,
+        rounds_max: usize,
+        tools_used: usize,
+        tools_max: usize,
+        usage: polymorph_core::TokenUsage,
+        tokens_estimated: Option<bool>,
+        estimated_cost_micros: Option<u64>,
+        estimated_cost_usd_display: Option<String>,
+        cost_source: Option<polymorph_core::CostSource>,
+        by_role: BTreeMap<String, polymorph_core::TokenUsage>,
+    ) -> Self {
+        Self::Budget {
+            rounds_used,
+            rounds_max,
+            tools_used,
+            tools_max,
+            prompt_tokens: Some(usage.prompt),
+            completion_tokens: Some(usage.completion),
+            total_tokens: Some(usage.total()),
+            tokens_estimated,
+            estimated_cost_micros,
+            estimated_cost_usd_display,
+            cost_source,
+            by_role,
+        }
+    }
+
+    /// Construct a [`DriveEvent::Proof`] without `trust_tier` or `backend`.
+    pub fn proof(
+        verdict: impl Into<String>,
+        class: Option<String>,
+        certificate_digest: Option<String>,
+        summary: impl Into<String>,
+        certificate_source_present: Option<bool>,
+    ) -> Self {
+        Self::Proof {
+            verdict: verdict.into(),
+            class,
+            certificate_digest,
+            summary: summary.into(),
+            certificate_source_present,
+            trust_tier: None,
+            backend: None,
+        }
+    }
 }
 
 /// The drive contract (the live implementation over drive_plan +
@@ -482,5 +580,93 @@ mod tests {
     #[test]
     fn budget_line_shape() {
         assert_eq!(budget_line(2, 8, 5, 32), "round 2/8 · tools 5/32");
+    }
+
+    #[test]
+    fn budget_event_deserializes_legacy_json_and_roundtrips_v1_2() {
+        let legacy = serde_json::json!({
+            "Budget": {
+                "rounds_used": 2,
+                "rounds_max": 8,
+                "tools_used": 5,
+                "tools_max": 32
+            }
+        });
+        let decoded: DriveEvent = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded, DriveEvent::budget(2, 8, 5, 32));
+        let reencoded = serde_json::to_value(&decoded).unwrap();
+        assert_eq!(
+            reencoded,
+            serde_json::json!({
+                "Budget": {
+                    "rounds_used": 2,
+                    "rounds_max": 8,
+                    "tools_used": 5,
+                    "tools_max": 32
+                }
+            })
+        );
+
+        let mut by_role = BTreeMap::new();
+        by_role.insert(
+            "review".to_string(),
+            polymorph_core::TokenUsage::new(400, 100),
+        );
+        by_role.insert("act".to_string(), polymorph_core::TokenUsage::new(600, 200));
+        let full = DriveEvent::budget_with_usage(
+            3,
+            8,
+            12,
+            32,
+            polymorph_core::TokenUsage::new(1000, 300),
+            Some(false),
+            Some(0),
+            Some("$0.000000".to_string()),
+            Some(polymorph_core::CostSource::LocalZero),
+            by_role,
+        );
+        let full_json = serde_json::to_string(&full).unwrap();
+        let roundtripped: DriveEvent = serde_json::from_str(&full_json).unwrap();
+        assert_eq!(roundtripped, full);
+    }
+
+    #[test]
+    fn proof_event_deserializes_legacy_json_and_roundtrips_v1_2() {
+        let legacy = serde_json::json!({
+            "Proof": {
+                "verdict": "proved",
+                "class": "invariant",
+                "certificate_digest": "sha256:abc",
+                "summary": "ok",
+                "certificate_source_present": true
+            }
+        });
+        let decoded: DriveEvent = serde_json::from_value(legacy).unwrap();
+        assert_eq!(
+            decoded,
+            DriveEvent::proof(
+                "proved",
+                Some("invariant".to_string()),
+                Some("sha256:abc".to_string()),
+                "ok",
+                Some(true),
+            )
+        );
+        let reencoded = serde_json::to_value(&decoded).unwrap();
+        assert_eq!(reencoded["Proof"].get("trust_tier"), None);
+        assert_eq!(reencoded["Proof"].get("backend"), None);
+
+        let full = DriveEvent::Proof {
+            verdict: "proved".to_string(),
+            class: Some("refinement".to_string()),
+            certificate_digest: Some("sha256:def".to_string()),
+            summary: "verified".to_string(),
+            certificate_source_present: Some(true),
+            trust_tier: Some("formal_deductive".to_string()),
+            backend: Some("verus".to_string()),
+        };
+        let full_json = serde_json::to_string(&full).unwrap();
+        let roundtripped: DriveEvent = serde_json::from_str(&full_json).unwrap();
+        assert_eq!(roundtripped, full);
     }
 }

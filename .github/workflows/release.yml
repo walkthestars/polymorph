@@ -270,6 +270,49 @@ jobs:
         run: |
           # Remove the granular manifests
           rm -f artifacts/*-dist-manifest.json
+      - name: Install Rust toolchain for SBOM
+        uses: dtolnay/rust-toolchain@stable
+      - name: Generate CycloneDX SBOMs
+        shell: bash
+        env:
+          CARGO_CYCLONEDX_VERSION: "0.5.10"
+          CARGO_CYCLONEDX_SHA256: "2e4ef64a53c0a38d4b7d805c593b5f47ecd29821e98d81e484d03abaa0edb95f"
+          RELEASE_TAG: "${{ needs.plan.outputs.tag }}"
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/cargo-cyclonedx.tar.xz"
+          extract="$RUNNER_TEMP/cargo-cyclonedx"
+          curl --proto '=https' --tlsv1.2 -fsSL \
+            "https://github.com/CycloneDX/cyclonedx-rust-cargo/releases/download/cargo-cyclonedx-${CARGO_CYCLONEDX_VERSION}/cargo-cyclonedx-x86_64-unknown-linux-gnu.tar.xz" \
+            -o "$archive"
+          echo "${CARGO_CYCLONEDX_SHA256}  ${archive}" | sha256sum -c -
+          mkdir -p "$extract"
+          tar -xf "$archive" -C "$extract"
+          bin="$(find "$extract" -type f -name cargo-cyclonedx | head -n 1)"
+          if [ -z "$bin" ]; then
+            echo "ERROR: cargo-cyclonedx binary not found in archive" >&2
+            exit 1
+          fi
+          install -m 0755 "$bin" "$HOME/.cargo/bin/cargo-cyclonedx"
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" \
+            cargo cyclonedx --format json --describe binaries --spec-version 1.5 --target all
+          cp crates/polymorph-swe/polymorph_bin.cdx.json "artifacts/polymorph-swe-${RELEASE_TAG}.cdx.json"
+          cp crates/polymorph-watch/polymorph-watch_bin.cdx.json "artifacts/polymorph-watch-${RELEASE_TAG}.cdx.json"
+          jq -e '.bomFormat == "CycloneDX"' "artifacts/polymorph-swe-${RELEASE_TAG}.cdx.json" > /dev/null
+          jq -e '.bomFormat == "CycloneDX"' "artifacts/polymorph-watch-${RELEASE_TAG}.cdx.json" > /dev/null
+          rm -f crates/polymorph-swe/polymorph_bin.cdx.json crates/polymorph-watch/polymorph-watch_bin.cdx.json
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          (
+            cd artifacts
+            rm -f SHA256SUMS.txt
+            find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' ! -name '*.sha256' -printf '%f\n' \
+              | LC_ALL=C sort \
+              | xargs -r sha256sum > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
       - name: Create GitHub Release
         env:
           PRERELEASE_FLAG: "${{ fromJson(steps.host.outputs.manifest).announcement_is_prerelease && '--prerelease' || '' }}"

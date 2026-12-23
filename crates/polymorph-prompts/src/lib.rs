@@ -25,6 +25,8 @@ pub const PACK_PATHS: &[&str] = &[
     "glm/glm-5.3/str_replace.md",
     "deepseek/deepseek-v4.1-flash/act.md",
     "deepseek/deepseek-v4.1-flash/edit.md",
+    "ollama/local/act.md",
+    "ollama/local/review.md",
 ];
 
 /// Contents of an embedded pack, or `None` when `path` names no built-in.
@@ -61,6 +63,8 @@ pub fn embedded(path: &str) -> Option<&'static str> {
         "deepseek/deepseek-v4.1-flash/edit.md" => Some(include_str!(
             "../prompts/deepseek/deepseek-v4.1-flash/edit.md"
         )),
+        "ollama/local/act.md" => Some(include_str!("../prompts/ollama/local/act.md")),
+        "ollama/local/review.md" => Some(include_str!("../prompts/ollama/local/review.md")),
         _ => None,
     }
 }
@@ -71,7 +75,7 @@ mod tests {
 
     #[test]
     fn pack_paths_is_the_full_manifest() {
-        assert_eq!(PACK_PATHS.len(), 8);
+        assert_eq!(PACK_PATHS.len(), 10);
         for key in PACK_PATHS {
             assert!(!key.is_empty(), "empty key in PACK_PATHS");
             assert!(!key.starts_with("prompts/"), "{key} keeps the prefix");
@@ -121,5 +125,54 @@ mod tests {
         assert!(embedded("prompts\\unknown.md").is_none());
         assert!(embedded("").is_none());
         assert!(embedded("prompts/").is_none());
+    }
+
+    #[test]
+    fn ollama_local_packs_are_lean_and_embedded() {
+        for key in ["ollama/local/act.md", "ollama/local/review.md"] {
+            let body = embedded(key).unwrap_or_else(|| panic!("{key} must be embedded"));
+            assert!(
+                body.len() < 1200,
+                "{key} is {} bytes, must be < 1200 bytes",
+                body.len()
+            );
+            assert!(!body.contains('\r'), "{key} must use LF line endings");
+        }
+    }
+
+    #[test]
+    fn embedded_ollama_packs_match_prompts_toml() {
+        let manifest_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("prompts.toml");
+        let manifest = std::fs::read_to_string(&manifest_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", manifest_path.display()));
+        for (section, key) in [
+            ("ollama-local-act", "ollama/local/act.md"),
+            ("ollama-local-review", "ollama/local/review.md"),
+        ] {
+            let expected_header = format!("[packs.{section}]");
+            assert!(
+                manifest.contains(&expected_header),
+                "prompts.toml missing {expected_header}"
+            );
+            let expected_path = format!("path = \"crates/polymorph-prompts/prompts/{key}\"");
+            assert!(
+                manifest.contains(&expected_path),
+                "prompts.toml missing {expected_path}"
+            );
+            let body = embedded(key).unwrap();
+            let disk_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("prompts")
+                .join(key);
+            let disk_bytes = std::fs::read(&disk_path)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", disk_path.display()));
+            assert_eq!(
+                body.as_bytes(),
+                disk_bytes.as_slice(),
+                "{key} drifted from disk"
+            );
+        }
     }
 }

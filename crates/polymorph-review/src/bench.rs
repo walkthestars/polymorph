@@ -72,22 +72,22 @@ pub fn write_files(dir: &Path, files: &BTreeMap<String, String>) -> anyhow::Resu
 /// branch commits via `add -A`. A seeded `.gitignore` keeps both clean. A manifest-shipped
 /// `.gitignore` wins when present (never overwritten).
 pub fn materialize_repo(dir: &Path, files: &BTreeMap<String, String>) -> anyhow::Result<()> {
-    use std::process::{Command, Stdio};
     write_files(dir, files)?;
     if !files.contains_key(".gitignore") {
         std::fs::write(dir.join(".gitignore"), "/target\nCargo.lock\n")?;
     }
+    let env_policy = polymorph_core::env_scrub::EnvScrubPolicy::default();
     let run = |args: &[&str]| -> anyhow::Result<()> {
-        let status = Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map_err(|e| anyhow::anyhow!("cannot spawn git: {e}"))?;
-        if status.success() {
+        let out = polymorph_core::git_safe::run_git_std(
+            Some(dir),
+            args,
+            true,
+            &env_policy,
+            Duration::from_secs(60),
+            polymorph_core::proc_tree::OutputLimit::default(),
+        )
+        .map_err(|e| anyhow::anyhow!("cannot run git {}: {e}", args.join(" ")))?;
+        if out.status.is_some_and(|s| s.success()) {
             Ok(())
         } else {
             anyhow::bail!("git {} failed in {}", args.join(" "), dir.display())

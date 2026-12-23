@@ -15,7 +15,9 @@
 //! test).
 
 use super::{FileSection, HashlineError, Op, Patch, SnapshotStore};
+use polymorph_core::path_guard::{contain_within, ProtectedPaths, ProtectedPathsOptions};
 use std::collections::{BTreeMap, HashMap};
+use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 
 /// What happened to one file.
@@ -408,16 +410,40 @@ pub struct DiskReport {
     pub files: Vec<(String, FileAction)>,
 }
 
-/// Validate every section (reads + pure core), then write all (temp + rename).
-/// Any validation failure → zero files touched. Temp files are removed on any
-/// write-phase failure.
+/// Validate every section (reads + pure core + canonical containment +
+/// protected paths), then write all atomically (`tempfile_in` + `sync_all` +
+/// `persist`). Any validation failure leaves every file untouched.
 pub fn apply_to_disk(
     patch: &Patch,
     root: &Path,
     store: &SnapshotStore,
 ) -> Result<DiskReport, HashlineError> {
+    apply_to_disk_with_protection(patch, root, store, None)
+}
+
+/// [`apply_to_disk`] with an explicit [`ProtectedPaths`] ruleset (defaults to
+/// [`ProtectedPathsOptions::default`] when `None`).
+pub fn apply_to_disk_with_protection(
+    patch: &Patch,
+    root: &Path,
+    store: &SnapshotStore,
+    protected: Option<&ProtectedPaths>,
+) -> Result<DiskReport, HashlineError> {
+    let compiled_default;
+    let rules = match protected {
+        Some(r) => r,
+        None => {
+            compiled_default = ProtectedPaths::compile(root, &ProtectedPathsOptions::default())
+                .map_err(|e| HashlineError::Io {
+                    path: root.display().to_string(),
+                    detail: format!("failed to compile protected paths: {e}"),
+                })?;
+            &compiled_default
+        }
+    };
+
     // Phase 1 — validate everything. No writes below this line until every
-    // section has produced its new bytes.
+    // section has passed containment, protection, tag, bounds, and overlap checks.
     struct Pending {
         section_path: String,
         target: PathBuf,
@@ -426,11 +452,30 @@ pub fn apply_to_disk(
         rename_dest: Option<PathBuf>,
     }
     let mut pending: Vec<Pending> = Vec::new();
+    let mut targets: HashMap<String, PathBuf> = HashMap::new();
     // Pure-core inputs, built per section from disk reads.
     let mut core_inputs: BTreeMap<String, String> = BTreeMap::new();
     let mut styles: HashMap<String, Normalized> = HashMap::new();
     for sec in &patch.sections {
-        let target = contain(root, &sec.path)?;
+        let _ = contain(root, &sec.path)?;
+        let target = rules
+            .check_writable(root, Path::new(&sec.path))
+            .map_err(|e| match e {
+                polymorph_core::path_guard::PathGuardError::OutsideRoot { .. }
+                | polymorph_core::path_guard::PathGuardError::SymlinkEscape { .. }
+                | polymorph_core::path_guard::PathGuardError::NtfsHazard { .. }
+                | polymorph_core::path_guard::PathGuardError::NullByte { .. }
+                | polymorph_core::path_guard::PathGuardError::EmptyPath => {
+                    HashlineError::Traversal(format!("{}: {e}", sec.path))
+                }
+                other => HashlineError::Io {
+                    path: sec.path.clone(),
+                    detail: other.to_string(),
+                },
+            })?;
+        // Redundant canonical check ensures symlink containment on all inputs.
+        let _ = contain_within(root, &target)
+            .map_err(|e| HashlineError::Traversal(format!("{}: {e}", sec.path)))?;
         let bytes = std::fs::read(&target).map_err(|e| HashlineError::Io {
             path: sec.path.clone(),
             detail: format!("read failed (create the file with write first): {e}"),
@@ -439,10 +484,11 @@ pub fn apply_to_disk(
         core_inputs.insert(sec.path.clone(), norm.text.clone());
         // stash full Normalized for the write phase
         styles.insert(sec.path.clone(), norm);
+        targets.insert(sec.path.clone(), target);
     }
     let results = apply_to_strings(patch, &core_inputs, store)?;
     for sec in &patch.sections {
-        let target = contain(root, &sec.path)?;
+        let target = targets[&sec.path].clone();
         let res = &results[&sec.path];
         let norm = &styles[&sec.path];
         match &res.action {
@@ -471,7 +517,22 @@ pub fn apply_to_disk(
                 rename_dest: None,
             }),
             FileAction::Renamed { to } => {
-                let dest = contain(root, to)?;
+                let _ = contain(root, to)?;
+                let dest = rules
+                    .check_writable(root, Path::new(to))
+                    .map_err(|e| match e {
+                        polymorph_core::path_guard::PathGuardError::OutsideRoot { .. }
+                        | polymorph_core::path_guard::PathGuardError::SymlinkEscape { .. }
+                        | polymorph_core::path_guard::PathGuardError::NtfsHazard { .. }
+                        | polymorph_core::path_guard::PathGuardError::NullByte { .. }
+                        | polymorph_core::path_guard::PathGuardError::EmptyPath => {
+                            HashlineError::Traversal(format!("{to}: {e}"))
+                        }
+                        other => HashlineError::Io {
+                            path: to.clone(),
+                            detail: other.to_string(),
+                        },
+                    })?;
                 if dest.exists() {
                     return Err(HashlineError::Io {
                         path: to.clone(),
@@ -500,15 +561,8 @@ pub fn apply_to_disk(
         }
     }
 
-    // Phase 2 — write everything. Track temps for cleanup.
-    let mut tmps: Vec<PathBuf> = Vec::new();
+    // Phase 2 — write everything atomically via `tempfile_in` + `sync_all` + `persist`.
     let mut report = DiskReport { files: Vec::new() };
-    let fail = |tmps: &[PathBuf], e: HashlineError| {
-        for t in tmps {
-            let _ = std::fs::remove_file(t);
-        }
-        e
-    };
     for p in &pending {
         match (&p.action, &p.new_bytes, &p.rename_dest) {
             (FileAction::Edited { noop: true }, _, _) => {
@@ -517,67 +571,53 @@ pub fn apply_to_disk(
                     .push((p.section_path.clone(), p.action.clone()));
             }
             (FileAction::Edited { .. }, Some(bytes), _) => {
-                let tmp = p.target.with_extension("polymorph-tmp");
-                if let Err(e) = std::fs::write(&tmp, bytes) {
-                    return Err(fail(
-                        &tmps,
-                        HashlineError::Io {
-                            path: p.section_path.clone(),
-                            detail: format!("temp write failed: {e}"),
-                        },
-                    ));
-                }
-                tmps.push(tmp.clone());
-                if let Err(e) = std::fs::rename(&tmp, &p.target) {
-                    return Err(fail(
-                        &tmps,
-                        HashlineError::Io {
-                            path: p.section_path.clone(),
-                            detail: format!("atomic rename failed: {e}"),
-                        },
-                    ));
-                }
-                tmps.retain(|t| t != &tmp);
+                let parent = p.target.parent().unwrap_or(root);
+                let mut tmp = tempfile::Builder::new()
+                    .prefix(".polymorph-tmp-")
+                    .tempfile_in(parent)
+                    .map_err(|e| HashlineError::Io {
+                        path: p.section_path.clone(),
+                        detail: format!("temp create failed: {e}"),
+                    })?;
+                tmp.write_all(bytes).map_err(|e| HashlineError::Io {
+                    path: p.section_path.clone(),
+                    detail: format!("temp write failed: {e}"),
+                })?;
+                tmp.as_file().sync_all().map_err(|e| HashlineError::Io {
+                    path: p.section_path.clone(),
+                    detail: format!("temp sync failed: {e}"),
+                })?;
+                tmp.persist(&p.target).map_err(|e| HashlineError::Io {
+                    path: p.section_path.clone(),
+                    detail: format!("atomic rename failed: {}", e.error),
+                })?;
                 report
                     .files
                     .push((p.section_path.clone(), p.action.clone()));
             }
             (FileAction::Deleted, _, _) => {
-                if let Err(e) = std::fs::remove_file(&p.target) {
-                    return Err(fail(
-                        &tmps,
-                        HashlineError::Io {
-                            path: p.section_path.clone(),
-                            detail: format!("delete failed: {e}"),
-                        },
-                    ));
-                }
+                std::fs::remove_file(&p.target).map_err(|e| HashlineError::Io {
+                    path: p.section_path.clone(),
+                    detail: format!("delete failed: {e}"),
+                })?;
                 report
                     .files
                     .push((p.section_path.clone(), p.action.clone()));
             }
             (FileAction::Renamed { .. }, _, Some(dest)) => {
-                if let Err(e) = std::fs::rename(&p.target, dest) {
-                    return Err(fail(
-                        &tmps,
-                        HashlineError::Io {
-                            path: p.section_path.clone(),
-                            detail: format!("rename failed: {e}"),
-                        },
-                    ));
-                }
+                std::fs::rename(&p.target, dest).map_err(|e| HashlineError::Io {
+                    path: p.section_path.clone(),
+                    detail: format!("rename failed: {e}"),
+                })?;
                 report
                     .files
                     .push((p.section_path.clone(), p.action.clone()));
             }
             _ => {
-                return Err(fail(
-                    &tmps,
-                    HashlineError::Io {
-                        path: p.section_path.clone(),
-                        detail: "internal: pending entry malformed".into(),
-                    },
-                ));
+                return Err(HashlineError::Io {
+                    path: p.section_path.clone(),
+                    detail: "internal: pending entry malformed".into(),
+                });
             }
         }
     }
@@ -590,8 +630,18 @@ pub fn apply_text_to_disk(
     root: &Path,
     store: &SnapshotStore,
 ) -> Result<DiskReport, HashlineError> {
+    apply_text_to_disk_with_protection(patch_text, root, store, None)
+}
+
+/// Parse + apply to disk with an explicit [`ProtectedPaths`] ruleset.
+pub fn apply_text_to_disk_with_protection(
+    patch_text: &str,
+    root: &Path,
+    store: &SnapshotStore,
+    protected: Option<&ProtectedPaths>,
+) -> Result<DiskReport, HashlineError> {
     let patch = super::parse(patch_text)?;
-    apply_to_disk(&patch, root, store)
+    apply_to_disk_with_protection(&patch, root, store, protected)
 }
 
 #[cfg(test)]

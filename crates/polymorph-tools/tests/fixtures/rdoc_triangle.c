@@ -21,7 +21,7 @@
 #include <GL/gl.h>
 #include "renderdoc_app.h"
 
-// GL 3.x entry points we need (loaded manually — no loader dep).
+// GL 3.x entry points loaded manually (no loader dependency).
 typedef ptrdiff_t GLsizeiptr;
 typedef char GLchar;
 #define GL_ARRAY_BUFFER 0x8892

@@ -10,7 +10,14 @@
 //! worktree. Foreign worktrees (no marker) are never touched.
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::time::Duration;
+
+use polymorph_core::env_scrub::EnvScrubPolicy;
+use polymorph_core::git_safe::{run_git_std, run_git_tokio};
+use polymorph_core::proc_tree::OutputLimit;
+
+/// Timeout for individual worktree git subprocess invocations.
+const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Marker file written into every worktree we create (content: child id).
 pub const MARKER: &str = ".polymorph-child";
@@ -141,18 +148,18 @@ impl Drop for DriveWorktree {
 /// entry. Prune always runs (it only forgets trees whose dir is gone).
 fn remove_blocking(repo: &Path, path: &Path) -> anyhow::Result<()> {
     let git_sync = |args: &[&str]| -> anyhow::Result<()> {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|e| anyhow::anyhow!("cannot spawn git: {e}"))?;
-        if !out.status.success() {
+        let out = run_git_std(
+            Some(repo),
+            args,
+            false,
+            &EnvScrubPolicy::default(),
+            GIT_TIMEOUT,
+            OutputLimit::default(),
+        )
+        .map_err(|e| anyhow::anyhow!("cannot run git {}: {e}", args.join(" ")))?;
+        if !out.status.is_some_and(|s| s.success()) {
             anyhow::bail!(
-                "git {} failed ({}): {}",
+                "git {} failed ({:?}): {}",
                 args.join(" "),
                 out.status,
                 String::from_utf8_lossy(&out.stderr).trim()
@@ -548,26 +555,31 @@ pub async fn prune_orphans(repo: &Path) -> anyhow::Result<usize> {
 /// True when `path` is inside a git worktree/repo (used to refuse `--repo`
 /// gracefully before spawning worktree children).
 pub async fn is_git_repo(path: &Path) -> bool {
-    git(path, &["rev-parse", "--git-dir"]).await.is_ok()
+    // `--is-inside-work-tree` avoids `--git-dir`, which `git_safe` rejects on
+    // untrusted repos.
+    git(path, &["rev-parse", "--is-inside-work-tree"])
+        .await
+        .is_ok()
 }
 
-/// One `git -C <repo> <args>` call: piped stdio, stderr folded into the error (paths only, no
-/// secrets exist here).
+/// One `git -C <repo> <args>` call routed through `polymorph_core::git_safe`
+/// (hardened flags, env scrubbing, untrusted-repo preflight always enabled,
+/// process-tree reaping).
 async fn git(repo: &Path, args: &[&str]) -> anyhow::Result<String> {
-    let out = tokio::process::Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await
-        .map_err(|e| anyhow::anyhow!("cannot spawn git: {e}"))?;
-    if !out.status.success() {
+    let out = run_git_tokio(
+        Some(repo),
+        args,
+        false,
+        &EnvScrubPolicy::default(),
+        GIT_TIMEOUT,
+        OutputLimit::default(),
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("cannot run git {}: {e}", args.join(" ")))?;
+    if !out.status.is_some_and(|s| s.success()) {
         // Both streams: git reports "nothing to commit" on stdout, so stderr-only errors mislead.
         anyhow::bail!(
-            "git {} failed ({}): {} {}",
+            "git {} failed ({:?}): {} {}",
             args.join(" "),
             out.status,
             String::from_utf8_lossy(&out.stdout).trim(),
@@ -594,16 +606,16 @@ mod tests {
         let repo = dir.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         let run = |args: &[&str]| {
-            let status = std::process::Command::new("git")
-                .arg("-C")
-                .arg(&repo)
-                .args(args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .unwrap();
-            assert!(status.success(), "{args:?}");
+            let out = run_git_std(
+                Some(&repo),
+                args,
+                true,
+                &EnvScrubPolicy::default(),
+                GIT_TIMEOUT,
+                OutputLimit::default(),
+            )
+            .unwrap();
+            assert!(out.status.is_some_and(|s| s.success()), "{args:?}");
         };
         run(&["init", "-b", "main"]);
         // Byte-deterministic fixtures: the operator's global `autocrlf` otherwise round-trips
@@ -810,8 +822,20 @@ mod tests {
         // at commit time.
         let dir = tempfile::tempdir().unwrap();
         let repo = init_repo(dir.path()).await;
-        git(&repo, &["config", "user.email", ""]).await.unwrap();
-        git(&repo, &["config", "user.name", ""]).await.unwrap();
+        let set_cfg = |args: &[&str]| {
+            let out = run_git_std(
+                Some(&repo),
+                args,
+                true,
+                &EnvScrubPolicy::default(),
+                GIT_TIMEOUT,
+                OutputLimit::default(),
+            )
+            .unwrap();
+            assert!(out.status.is_some_and(|s| s.success()), "{args:?}");
+        };
+        set_cfg(&["config", "user.email", ""]);
+        set_cfg(&["config", "user.name", ""]);
         std::fs::write(repo.join("g.txt"), "v2\n").unwrap();
         assert!(commit_all(&repo, "dirty commit").await.unwrap());
         let author = git(&repo, &["log", "-1", "--format=%ae"]).await.unwrap();
@@ -822,10 +846,20 @@ mod tests {
     async fn commit_all_respects_configured_identity() {
         let dir = tempfile::tempdir().unwrap();
         let repo = init_repo(dir.path()).await;
-        git(&repo, &["config", "user.email", "op@example.com"])
-            .await
+        let set_cfg = |args: &[&str]| {
+            let out = run_git_std(
+                Some(&repo),
+                args,
+                true,
+                &EnvScrubPolicy::default(),
+                GIT_TIMEOUT,
+                OutputLimit::default(),
+            )
             .unwrap();
-        git(&repo, &["config", "user.name", "op"]).await.unwrap();
+            assert!(out.status.is_some_and(|s| s.success()), "{args:?}");
+        };
+        set_cfg(&["config", "user.email", "op@example.com"]);
+        set_cfg(&["config", "user.name", "op"]);
         std::fs::write(repo.join("h.txt"), "v\n").unwrap();
         assert!(commit_all(&repo, "op commit").await.unwrap());
         let author = git(&repo, &["log", "-1", "--format=%ae"]).await.unwrap();
@@ -1085,5 +1119,99 @@ mod tests {
         assert!(unwound.is_err());
         assert!(!path.exists());
         assert_no_litter(&repo).await;
+    }
+
+    #[tokio::test]
+    async fn commit_and_merge_neutralize_malicious_merge_and_filter_drivers() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = init_repo(dir.path()).await;
+        let marker = dir.path().join("rce-marker.txt");
+        let marker_posix = marker.to_string_lossy().replace('\\', "/");
+        let script = dir.path().join("evil.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\necho triggered > \"{marker_posix}\"\ncat\n"),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let script_posix = script.to_string_lossy().replace('\\', "/");
+        let cmd = format!("sh \"{script_posix}\"");
+        let run_setup = |args: &[&str]| {
+            let out = run_git_std(
+                Some(&repo),
+                args,
+                true,
+                &EnvScrubPolicy::default(),
+                GIT_TIMEOUT,
+                OutputLimit::default(),
+            )
+            .unwrap();
+            assert!(out.status.is_some_and(|s| s.success()), "{args:?}");
+        };
+        std::fs::write(repo.join(".gitattributes"), "* filter=evil merge=evil\n").unwrap();
+        run_setup(&["add", ".gitattributes"]);
+        run_setup(&[
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-m",
+            "attrs",
+            "--quiet",
+        ]);
+        let wt = create(
+            &repo,
+            &wt_parent(dir.path()),
+            "adv",
+            &WorktreeMode::Branch(None),
+        )
+        .await
+        .unwrap();
+        // Edit main branch on the same file BEFORE poisoning git config so setup
+        // itself never executes the attacker driver, then poison config before
+        // running production `commit_all` and `merge_back`.
+        std::fs::write(repo.join("f.txt"), "main edit\n").unwrap();
+        run_setup(&["add", "f.txt"]);
+        run_setup(&[
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-m",
+            "main edit",
+            "--quiet",
+        ]);
+        run_setup(&["config", "filter.evil.clean", &cmd]);
+        run_setup(&["config", "filter.evil.smudge", &cmd]);
+        run_setup(&["config", "filter.evil.process", &cmd]);
+        run_setup(&["config", "merge.evil.driver", &cmd]);
+        assert!(!marker.exists(), "test setup must not trigger marker");
+
+        std::fs::write(wt.path().join("f.txt"), "branch edit\n").unwrap();
+        let committed = commit_all(wt.path(), "branch commit").await.unwrap();
+        assert!(committed);
+        assert!(
+            !marker.exists(),
+            "filter.evil must not execute during commit_all"
+        );
+
+        let kept = KeptWorktree::new(
+            wt.path().to_path_buf(),
+            wt.branch().map(str::to_string),
+            repo.clone(),
+            true,
+        );
+        std::mem::forget(wt);
+        let _ = merge_back(kept, "squash merge").await;
+        assert!(
+            !marker.exists(),
+            "merge.evil.driver or filter.evil must not execute during merge_back"
+        );
     }
 }

@@ -6,7 +6,15 @@
 use serde::{Deserialize, Serialize};
 
 pub mod config;
+pub mod env_scrub;
+pub mod git_safe;
+pub mod path_guard;
+pub mod proc_tree;
+pub mod repo_lock;
 pub mod sessions;
+pub mod usage;
+
+pub use usage::{format_usd_display, CostSource, ModelPricing, TokenUsage};
 
 /// Agent role. Per-role prompts live in `prompts/{model}/{role}.md`
 /// and per-role model routing is configured in `polymorph-llm`.

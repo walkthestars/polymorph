@@ -178,14 +178,26 @@ pub fn read_text(path: &Path, offset: usize, limit: usize) -> Result<ReadPage, F
     })
 }
 
-/// Write `content` to `path`, creating parent directories as needed.
+/// Write `content` to `path` atomically via temp file, `sync_all`, and persist,
+/// creating parent directories as needed.
 pub fn write_text(path: &Path, content: &str) -> Result<(), FsError> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| io_err(path, e))?;
+    use std::io::Write as _;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            std::fs::create_dir_all(p).map_err(|e| io_err(path, e))?;
+            p
         }
-    }
-    std::fs::write(path, content).map_err(|e| io_err(path, e))
+        _ => Path::new("."),
+    };
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".polymorph-tmp-")
+        .tempfile_in(parent)
+        .map_err(|e| io_err(path, e))?;
+    tmp.write_all(content.as_bytes())
+        .map_err(|e| io_err(path, e))?;
+    tmp.as_file().sync_all().map_err(|e| io_err(path, e))?;
+    tmp.persist(path).map_err(|e| io_err(path, e.error))?;
+    Ok(())
 }
 
 /// One grep hit.
@@ -373,6 +385,7 @@ pub fn stamp_tree(dir: &Path, hidden: &[PathBuf], max_files: usize) -> Option<Tr
     let walker = ignore::WalkBuilder::new(dir)
         .hidden(false)
         .require_git(false)
+        .git_global(false)
         .filter_entry(move |e| {
             let is_dir = e.file_type().is_some_and(|t| t.is_dir());
             if is_dir && VCS_DIRS.iter().any(|v| e.file_name() == *v) {

@@ -238,6 +238,11 @@ impl ArtifactSet {
 }
 
 impl RenderedSet {
+    /// Resolved workdir-relative artifact identifiers in this rendering.
+    pub fn ids(&self) -> &[String] {
+        &self.ids
+    }
+
     /// Whether `raw` (any spelling) names a member — the executor drops such files from 's
     /// peripheral section (never twice).
     pub fn covers(&self, raw: &str) -> bool {
@@ -398,21 +403,28 @@ fn render_manifest(members: &[Member], base: &str) -> String {
     out
 }
 
-/// Run git (no shell) in `dir`; stdout on success, the trimmed stderr in
-/// the error otherwise.
+/// Run git via `polymorph_core::git_safe` with untrusted-repo posture
+/// (`repo_trusted = false`, hardened flags, env scrubbing, config preflight).
 fn git(dir: &Path, args: &[&str]) -> anyhow::Result<Vec<u8>> {
-    let out = std::process::Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => {
-                anyhow::anyhow!("--diff needs git on PATH (spawn failed: {e})")
-            }
-            _ => anyhow::anyhow!("--diff: cannot run git in {}: {e}", dir.display()),
-        })?;
-    if !out.status.success() {
+    let out = polymorph_core::git_safe::run_git_std(
+        Some(dir),
+        args,
+        false,
+        &polymorph_core::env_scrub::EnvScrubPolicy::default(),
+        std::time::Duration::from_secs(30),
+        polymorph_core::proc_tree::OutputLimit::default(),
+    )
+    .map_err(|e| match &e {
+        polymorph_core::git_safe::GitSafeError::Io { detail } => {
+            anyhow::anyhow!("--diff: cannot run git in {}: {detail}", dir.display())
+        }
+        other => anyhow::anyhow!(
+            "--diff: git {} blocked in {}: {other}",
+            args.join(" "),
+            dir.display()
+        ),
+    })?;
+    if !out.status.is_some_and(|s| s.success()) {
         anyhow::bail!(
             "git {} failed in {}: {}",
             args.join(" "),
@@ -505,6 +517,25 @@ fn git_show(dir: &Path, base: &str, git_path: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// Trusted test-fixture git helper for setting local repo config during tests.
+    fn test_git(dir: &Path, args: &[&str]) {
+        let out = polymorph_core::git_safe::run_git_std(
+            Some(dir),
+            args,
+            true,
+            &polymorph_core::env_scrub::EnvScrubPolicy::default(),
+            std::time::Duration::from_secs(30),
+            polymorph_core::proc_tree::OutputLimit::default(),
+        )
+        .unwrap();
+        assert!(
+            out.status.is_some_and(|s| s.success()),
+            "test git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
     /// A temp git repo with a local identity (never the real repo's).
     fn repo() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
@@ -515,14 +546,45 @@ mod tests {
             &["config", "core.autocrlf", "false"],
             &["config", "commit.gpgsign", "false"],
         ] {
-            git(dir.path(), args).unwrap();
+            test_git(dir.path(), args);
         }
         dir
     }
 
+    #[test]
+    fn diff_mode_neutralizes_untrusted_fsmonitor_and_external_diff() {
+        let dir = repo();
+        let d = dir.path();
+        write(d, "a.rs", "fn a() {}\n");
+        commit_all(d);
+        write(d, "a.rs", "fn a() { let _ = 1; }\n");
+        let marker = d.join("rce-marker.txt");
+        let marker_posix = marker.to_string_lossy().replace('\\', "/");
+        let hook = d.join("evil.sh");
+        std::fs::write(
+            &hook,
+            format!("#!/bin/sh\necho pwned > \"{marker_posix}\"\n"),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let hook_cmd = format!("sh \"{}\"", hook.to_string_lossy().replace('\\', "/"));
+        test_git(d, &["config", "core.fsmonitor", &hook_cmd]);
+        test_git(d, &["config", "diff.external", &hook_cmd]);
+        let rendered = diff("HEAD").render(d).unwrap();
+        assert!(rendered.text.contains("a.rs"), "{}", rendered.text);
+        assert!(
+            !marker.exists(),
+            "untrusted core.fsmonitor / diff.external must not execute during --diff"
+        );
+    }
+
     fn commit_all(dir: &Path) {
-        git(dir, &["add", "-A"]).unwrap();
-        git(dir, &["commit", "-q", "-m", "base"]).unwrap();
+        test_git(dir, &["add", "-A"]);
+        test_git(dir, &["commit", "-q", "-m", "base"]);
     }
 
     fn write(dir: &Path, path: &str, body: &str) {
@@ -619,12 +681,12 @@ mod tests {
         write(d, "mod.rs", "new\n");
         std::fs::remove_file(d.join("del.rs")).unwrap();
         write(d, "staged.rs", "s\n");
-        git(d, &["add", "staged.rs"]).unwrap();
+        test_git(d, &["add", "staged.rs"]);
         write(d, "dir with space/ünï.rs", "u\n");
         write(d, "noise.log", "ignored\n");
         std::fs::write(d.join("img.bin"), [0x89u8, 0, 1]).unwrap();
         // A rename is a deletion plus an addition (`--no-renames`).
-        git(d, &["mv", "ren_old.rs", "ren_new.rs"]).unwrap();
+        test_git(d, &["mv", "ren_old.rs", "ren_new.rs"]);
         let out = diff("HEAD").render(d).unwrap();
         assert!(
             out.text.starts_with(

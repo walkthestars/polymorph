@@ -103,6 +103,7 @@ async fn matrix_python_break_watch_eval() {
         args: vec!["-m".to_string(), "debugpy.adapter".to_string()],
         env: vec![("PYTHONPATH".to_string(), libs)],
         workdir: None,
+        allow_tcp_attach: false,
     })
     .await
     .unwrap();
@@ -154,6 +155,7 @@ async fn matrix_go_dlv_break_watch_eval() {
         ],
         env: vec![],
         workdir: Some(d.path().to_path_buf()),
+        allow_tcp_attach: true,
     };
     let mut client = DapTcpClient::connect_discovered(&spec, &[]).await.unwrap();
     let (watch, plain) = drive_break_eval(
@@ -211,6 +213,7 @@ async fn matrix_rust_codelldb_break_watch_eval() {
         args: vec![],
         env: vec![],
         workdir: None,
+        allow_tcp_attach: false,
     })
     .await
     .unwrap();
@@ -314,6 +317,7 @@ async fn matrix_csharp_netcoredbg_break_watch_eval() {
         args: vec!["--interpreter=vscode".to_string()],
         env: vec![],
         workdir: None,
+        allow_tcp_attach: false,
     })
     .await
     .unwrap();

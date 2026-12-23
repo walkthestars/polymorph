@@ -172,8 +172,14 @@ fn parse_finding(index: usize, raw: &serde_json::Value) -> Result<Finding, Verdi
             });
         }
     };
-    let file = text_field(obj, index, "file")?;
-    let line = obj.get("line").and_then(lenient_line);
+    let mut file = text_field(obj, index, "file")?;
+    let mut line = obj.get("line").and_then(lenient_line);
+    if line.is_none() {
+        if let Some((path, extracted)) = split_file_line(&file) {
+            file = path;
+            line = Some(extracted);
+        }
+    }
     let mut issue = text_field(obj, index, "issue")?;
     // A non-location `line` string is usually the quoted code the brief
     // asks for: keep it in the issue (bounded) unless already there.
@@ -195,6 +201,24 @@ fn parse_finding(index: usize, raw: &serde_json::Value) -> Result<Finding, Verdi
         issue,
         proposed_fix,
     })
+}
+
+/// Split a trailing `:line` suffix from `file` when the suffix is a positive
+/// decimal line number and the prefix is non-empty. Single-letter prefixes
+/// are left intact so Windows drive-relative paths are not split.
+fn split_file_line(file: &str) -> Option<(String, u32)> {
+    let (path, tail) = file.rsplit_once(':')?;
+    if path.trim().is_empty() {
+        return None;
+    }
+    if path.len() == 1 && path.as_bytes()[0].is_ascii_alphabetic() {
+        return None;
+    }
+    if tail.is_empty() || !tail.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let line = tail.parse::<u32>().ok().filter(|&n| n > 0)?;
+    Some((path.to_string(), line))
 }
 
 /// Bound on a non-location `line` string carried into the issue.
@@ -512,5 +536,158 @@ mod tests {
         };
         let s = serde_json::to_string(&v).unwrap();
         assert_eq!(parse_verdict(&s).unwrap(), v);
+    }
+
+    fn assert_no_min_max_keywords(value: &serde_json::Value, path: &str) {
+        match value {
+            serde_json::Value::Object(map) => {
+                assert!(
+                    !map.contains_key("minimum"),
+                    "schema must omit 'minimum' at {path}"
+                );
+                assert!(
+                    !map.contains_key("maximum"),
+                    "schema must omit 'maximum' at {path}"
+                );
+                for (k, v) in map {
+                    assert_no_min_max_keywords(v, &format!("{path}.{k}"));
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    assert_no_min_max_keywords(item, &format!("{path}[{i}]"));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn assert_strict_object(obj: &serde_json::Value, label: &str) {
+        assert_eq!(obj["type"], "object", "{label}: type must be object");
+        assert_eq!(
+            obj["additionalProperties"], false,
+            "{label}: additionalProperties must be false"
+        );
+        let props = obj["properties"]
+            .as_object()
+            .unwrap_or_else(|| panic!("{label}: properties must be an object"));
+        let required: std::collections::BTreeSet<&str> = obj["required"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{label}: required must be an array"))
+            .iter()
+            .map(|v| v.as_str().expect("required entries must be strings"))
+            .collect();
+        let prop_keys: std::collections::BTreeSet<&str> =
+            props.keys().map(String::as_str).collect();
+        assert_eq!(
+            required, prop_keys,
+            "{label}: required keys must exactly match properties"
+        );
+    }
+
+    #[test]
+    fn verdict_schema_passes_parse_finding_with_issue_and_proposed_fix_and_openai_strict_mode() {
+        let schema = polymorph_llm::verdict_v1_schema();
+        assert_strict_object(&schema, "root");
+        assert_strict_object(&schema["properties"]["findings"]["items"], "findings.items");
+        assert_no_min_max_keywords(&schema, "root");
+        assert!(schema["properties"]["confidence"].get("minimum").is_none());
+        assert!(schema["properties"]["confidence"].get("maximum").is_none());
+
+        let conforming = r#"{
+            "verdict": "fail",
+            "findings": [
+                {
+                    "severity": "P1",
+                    "file": "src/lib.rs",
+                    "line": 12,
+                    "issue": "missing bounds check",
+                    "proposed_fix": "check index against slice length"
+                }
+            ],
+            "confidence": 0.85
+        }"#;
+        let parsed = parse_verdict(conforming).unwrap();
+        assert_eq!(parsed.verdict, VerdictKind::Fail);
+        assert_eq!(parsed.findings.len(), 1);
+        assert_eq!(parsed.findings[0].file, "src/lib.rs");
+        assert_eq!(parsed.findings[0].line, Some(12));
+        assert_eq!(parsed.findings[0].issue, "missing bounds check");
+        assert_eq!(
+            parsed.findings[0].proposed_fix,
+            "check index against slice length"
+        );
+
+        let normalized = r#"{
+            "verdict": "fail",
+            "findings": [
+                {
+                    "severity": "P2",
+                    "file": "src/lib.rs:42",
+                    "line": null,
+                    "issue": "unused variable",
+                    "proposed_fix": "remove the variable"
+                }
+            ],
+            "confidence": 0.7
+        }"#;
+        let parsed = parse_verdict(normalized).unwrap();
+        assert_eq!(parsed.findings[0].file, "src/lib.rs");
+        assert_eq!(parsed.findings[0].line, Some(42));
+
+        let win_with_line = r#"{
+            "verdict": "fail",
+            "findings": [
+                {
+                    "severity": "P2",
+                    "file": "C:\\repo\\src\\lib.rs:42",
+                    "line": null,
+                    "issue": "bad return",
+                    "proposed_fix": "return ok"
+                },
+                {
+                    "severity": "P3",
+                    "file": "C:\\repo\\src\\lib.rs",
+                    "line": null,
+                    "issue": "style",
+                    "proposed_fix": "format"
+                },
+                {
+                    "severity": "P3",
+                    "file": "src/lib.rs:0",
+                    "line": null,
+                    "issue": "zero line",
+                    "proposed_fix": "ignore"
+                },
+                {
+                    "severity": "P3",
+                    "file": "C:42",
+                    "line": null,
+                    "issue": "drive relative",
+                    "proposed_fix": "ignore"
+                }
+            ],
+            "confidence": 0.5
+        }"#;
+        let parsed = parse_verdict(win_with_line).unwrap();
+        assert_eq!(parsed.findings[0].file, "C:\\repo\\src\\lib.rs");
+        assert_eq!(parsed.findings[0].line, Some(42));
+        assert_eq!(parsed.findings[1].file, "C:\\repo\\src\\lib.rs");
+        assert_eq!(parsed.findings[1].line, None);
+        assert_eq!(parsed.findings[2].file, "src/lib.rs:0");
+        assert_eq!(parsed.findings[2].line, None);
+        assert_eq!(parsed.findings[3].file, "C:42");
+        assert_eq!(parsed.findings[3].line, None);
+
+        for bad in ["1.5", "-0.01", "\"NaN\"", "\"inf\"", "\"-inf\""] {
+            let payload = format!(r#"{{"verdict":"pass","findings":[],"confidence":{bad}}}"#);
+            assert!(
+                matches!(
+                    parse_verdict(&payload).unwrap_err(),
+                    VerdictError::BadConfidence(_)
+                ),
+                "expected BadConfidence for {bad}"
+            );
+        }
     }
 }

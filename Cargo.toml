@@ -17,7 +17,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.1.4"
+version = "1.2.0"
 edition = "2021"
 rust-version = "1.88"
 license = "AGPL-3.0-only"
@@ -40,7 +40,7 @@ figment = { version = "0.10", features = ["toml", "env"] }
 genai = "0.6"
 ratatui = "0.29"
 crossterm = { version = "0.28", features = ["event-stream"] }
-rmcp = { version = "3", features = ["client", "server", "transport-child-process", "transport-async-rw", "transport-io"] }
+rmcp = { version = "3.17", features = ["client", "server", "transport-child-process", "transport-async-rw", "transport-io"] }
 portable-pty = "0.9"
 grep-regex = "0.1"
 regex = "1"
@@ -52,7 +52,7 @@ sha2 = "0.10"
 toml = "0.8"
 insta = "1"
 wiremock = "0.6"
-reqwest = { version = "0.12", default-features = false, features = ["charset", "http2", "system-proxy", "json", "stream", "rustls-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["charset", "http2", "system-proxy", "json", "stream", "rustls"] }
 futures = "0.3"
 async-trait = "0.1"
 uuid = { version = "1", features = ["v4", "serde"] }
@@ -63,6 +63,13 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 tokio-rusqlite = "0.7"
 rusqlite_migration = "2"
 libc = "0.2"
+fs2 = "0.4"
+url = "2"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+ed25519-dalek = { version = "2", features = ["rand_core", "pkcs8", "pem"] }
+base64 = "0.22"
+syn = { version = "2", features = ["full", "visit"] }
+proc-macro2 = "1"
 
 # The profile that 'dist' will build with
 [profile.dist]

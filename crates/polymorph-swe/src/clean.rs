@@ -364,7 +364,7 @@ async fn clean_sessions_class(
 
 /// `polymorph clean`. `global_db` is the global `--db` override; `None` means
 /// `ROOT/.polymorph/sessions.db`. Prints one line per selected class plus a
-/// total. Returns `Err` — non-zero exit — iff any removal failed, after every
+/// total. Returns `Err` (non-zero exit) if any removal fails, after every
 /// class has run.
 pub async fn run(args: CleanArgs, global_db: Option<&Path>) -> anyhow::Result<()> {
     let cutoff = cutoff_unix(args.older_than_days, now_unix());

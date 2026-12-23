@@ -47,6 +47,107 @@ pub struct PlanDriveReport {
     pub graph: TaskGraph,
 }
 
+impl PlanDriveReport {
+    /// Returns `true` only when every task in the graph completed as `Done`,
+    /// no task remained unfinished, and no write-back error occurred.
+    pub fn all_succeeded(&self) -> bool {
+        self.unfinished.is_empty()
+            && self.tasks.iter().all(|t| {
+                matches!(t.report.outcome, Outcome::Passed { .. }) && t.writeback_error.is_none()
+            })
+            && self
+                .graph
+                .ordered()
+                .iter()
+                .all(|t| t.status == TaskStatus::Done)
+    }
+}
+
+/// Convert a [`PlanDriveReport`] into structured [`polymorph_drive::DriveEvent`]
+/// records (`PlanProgress`, accumulated `Budget`, and terminal `Finished` or `Halted`).
+pub fn plan_drive_events(
+    title: &str,
+    report: &PlanDriveReport,
+) -> Vec<polymorph_drive::DriveEvent> {
+    let mut events = Vec::new();
+    let tasks = report
+        .graph
+        .ordered()
+        .iter()
+        .map(|t| polymorph_drive::TaskRow {
+            id: t.id.clone(),
+            title: t.title.clone(),
+            status: format!("{:?}", t.status),
+        })
+        .collect();
+    events.push(polymorph_drive::DriveEvent::PlanProgress {
+        title: title.to_string(),
+        tasks,
+    });
+
+    let rounds_used: usize = report.tasks.iter().map(|t| t.report.rounds_log.len()).sum();
+    let mut total_usage: Option<polymorph_core::TokenUsage> = None;
+    let mut by_role: std::collections::BTreeMap<String, polymorph_core::TokenUsage> =
+        std::collections::BTreeMap::new();
+    let mut any_estimated = false;
+    for t in &report.tasks {
+        if let Some(u) = t.report.usage {
+            total_usage = Some(total_usage.map_or(u, |acc| acc.saturating_add(u)));
+        }
+        for (role, u) in &t.report.by_role {
+            by_role
+                .entry(role.clone())
+                .and_modify(|acc| acc.saturating_add_assign(*u))
+                .or_insert(*u);
+        }
+        any_estimated |= t.report.tokens_estimated;
+    }
+
+    let budget = match total_usage {
+        Some(usage) => polymorph_drive::DriveEvent::budget_with_usage(
+            rounds_used,
+            rounds_used,
+            0,
+            0,
+            usage,
+            Some(any_estimated),
+            None,
+            None,
+            None,
+            by_role,
+        ),
+        None => polymorph_drive::DriveEvent::Budget {
+            rounds_used,
+            rounds_max: rounds_used,
+            tools_used: 0,
+            tools_max: 0,
+            prompt_tokens: None,
+            completion_tokens: None,
+            total_tokens: None,
+            tokens_estimated: any_estimated.then_some(true),
+            estimated_cost_micros: None,
+            estimated_cost_usd_display: None,
+            cost_source: None,
+            by_role,
+        },
+    };
+    events.push(budget);
+
+    if report.all_succeeded() {
+        events.push(polymorph_drive::DriveEvent::Finished {
+            verdict: "PASSED".to_string(),
+        });
+    } else {
+        let reason = if report.unfinished.is_empty() {
+            "one or more tasks failed".to_string()
+        } else {
+            format!("unfinished tasks: {}", report.unfinished.join(", "))
+        };
+        events.push(polymorph_drive::DriveEvent::Halted { reason });
+    }
+    events
+}
+
 /// Drive a plan graph to quiescence: while tasks are ready, review each task's PLAN.md section and
 /// mark it Done (Passed) or Failed (Escalated). Hand-built graphs are validated first (fail-fast —
 /// cycles from disk die here, never mid-drive). Executor rewrites are IGNORED.
@@ -125,12 +226,19 @@ impl<E> LastWrite<E> {
 }
 
 #[async_trait]
-#[async_trait]
 impl<E: Executor> Executor for LastWrite<E> {
     async fn execute(&self, input: ExecutorInput) -> anyhow::Result<String> {
         let text = self.inner.execute(input).await?;
         *self.last.lock().unwrap() = Some(text.clone());
         Ok(text)
+    }
+
+    fn take_last_usage(&self) -> Option<polymorph_core::TokenUsage> {
+        self.inner.take_last_usage()
+    }
+
+    fn last_usage_estimated(&self) -> bool {
+        self.inner.last_usage_estimated()
     }
 }
 
@@ -138,6 +246,14 @@ impl<E: Executor> Executor for LastWrite<E> {
 impl<E: Executor> Executor for &E {
     async fn execute(&self, input: ExecutorInput) -> anyhow::Result<String> {
         (*self).execute(input).await
+    }
+
+    fn take_last_usage(&self) -> Option<polymorph_core::TokenUsage> {
+        (*self).take_last_usage()
+    }
+
+    fn last_usage_estimated(&self) -> bool {
+        (*self).last_usage_estimated()
     }
 }
 
@@ -604,5 +720,62 @@ mod tests {
         assert_eq!(rep.graph.get("a").unwrap().title, "title a");
         assert_eq!(rep.graph.get("a").unwrap().status, TaskStatus::Done);
         assert_eq!(rep.tasks[0].writeback_error, None);
+    }
+
+    #[tokio::test]
+    async fn plan_drive_events_emit_progress_accumulated_budget_and_terminal_status() {
+        struct UsageReviewer(Mutex<Vec<Result<Verdict, ReviewerError>>>);
+        #[async_trait]
+        impl Reviewer for UsageReviewer {
+            async fn review(&self, _input: ReviewerInput) -> Result<Verdict, ReviewerError> {
+                self.0.lock().unwrap().pop().expect("exhausted")
+            }
+            fn take_last_usage(&self) -> Option<polymorph_core::TokenUsage> {
+                Some(polymorph_core::TokenUsage::new(100, 25))
+            }
+        }
+        let executor = EchoExecutor {
+            calls: Mutex::new(0),
+        };
+        let rev_ok = UsageReviewer(Mutex::new(vec![Ok(pass()), Ok(pass()), Ok(pass())]));
+        let rep_ok = drive_plan(&cfg(), "plan", chain(), &rev_ok, &executor)
+            .await
+            .unwrap();
+        assert!(rep_ok.all_succeeded());
+        let events_ok = plan_drive_events("plan", &rep_ok);
+        assert!(matches!(
+            events_ok[0],
+            polymorph_drive::DriveEvent::PlanProgress { .. }
+        ));
+        match &events_ok[1] {
+            polymorph_drive::DriveEvent::Budget {
+                prompt_tokens,
+                completion_tokens,
+                total_tokens,
+                ..
+            } => {
+                assert_eq!(*prompt_tokens, Some(300));
+                assert_eq!(*completion_tokens, Some(75));
+                assert_eq!(*total_tokens, Some(375));
+            }
+            other => panic!("expected Budget, got {other:?}"),
+        }
+        assert_eq!(
+            events_ok[2],
+            polymorph_drive::DriveEvent::Finished {
+                verdict: "PASSED".to_string()
+            }
+        );
+
+        let rev_fail = UsageReviewer(Mutex::new(vec![Ok(fail()), Ok(fail()), Ok(pass())]));
+        let rep_fail = drive_plan(&cfg(), "plan", chain(), &rev_fail, &executor)
+            .await
+            .unwrap();
+        assert!(!rep_fail.all_succeeded());
+        let events_fail = plan_drive_events("plan", &rep_fail);
+        assert!(matches!(
+            events_fail.last(),
+            Some(polymorph_drive::DriveEvent::Halted { .. })
+        ));
     }
 }

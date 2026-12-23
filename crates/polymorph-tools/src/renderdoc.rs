@@ -5,8 +5,8 @@
 //! helpers. Binaries live host-side, never vendored (the lsp-servers.md precedent; roster:
 //! `docs/renderdoc.md`).
 //!
-//! Capture needs a PRESENTING sample (headless/offscreen apps capture nothing — upstream gap, not
-//! our deficit) and OpenGL ≥3.2 core. Never gate on `IsFrameCapturing` right after a trigger (reads
+//! Capture needs a PRESENTING sample (headless/offscreen apps capture nothing — upstream limit)
+//! and OpenGL ≥3.2 core. Never gate on `IsFrameCapturing` right after a trigger (reads
 //! 0 pre-present); `.rdc` existence is the proof.
 
 use anyhow::Context as _;
@@ -26,8 +26,7 @@ pub struct RenderdocSpec {
 impl RenderdocSpec {
     fn command(&self) -> tokio::process::Command {
         let mut c = tokio::process::Command::new(&self.cmd);
-        // A dropped capture must not strand a headed app: kill on drop
-        // covers the timeout path (the `exec.rs` / DAP precedent).
+        polymorph_core::env_scrub::apply_default_tokio(&mut c);
         c.kill_on_drop(true);
         c
     }
@@ -49,14 +48,23 @@ pub fn validate(cmd: &str) -> anyhow::Result<RenderdocSpec> {
 
 /// `renderdoccmd version` first line (e.g. `renderdoccmd x64 v1.46 …`).
 pub async fn version(spec: &RenderdocSpec) -> anyhow::Result<String> {
-    let out = spec
-        .command()
-        .arg("version")
-        .output()
-        .await
-        .with_context(|| format!("renderdoc version spawn {}", spec.cmd))?;
-    if !out.status.success() {
-        anyhow::bail!("renderdoc version exited {}", out.status);
+    let mut cmd = spec.command();
+    cmd.arg("version");
+    let out = polymorph_core::proc_tree::run_tokio_with_timeout(
+        &mut cmd,
+        std::time::Duration::from_secs(15),
+        polymorph_core::proc_tree::OutputLimit::default(),
+    )
+    .await
+    .with_context(|| format!("renderdoc version spawn {}", spec.cmd))?;
+    if out.timed_out {
+        anyhow::bail!("renderdoc version timed out");
+    }
+    let Some(status) = out.status else {
+        anyhow::bail!("renderdoc version exited without status");
+    };
+    if !status.success() {
+        anyhow::bail!("renderdoc version exited {status}");
     }
     Ok(String::from_utf8_lossy(&out.stdout)
         .lines()
@@ -100,16 +108,19 @@ pub async fn capture(
         .arg(workdir)
         .arg(exe);
     cmd.current_dir(workdir);
-    cmd.stdin(std::process::Stdio::null());
-    cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("renderdoc capture spawn {} {:?}", spec.cmd, exe))?;
-    let status = tokio::time::timeout(timeout, child.wait())
-        .await
-        .with_context(|| format!("renderdoc capture timed out after {timeout:?}"))?
-        .with_context(|| "renderdoc capture wait failed")?;
+    let out = polymorph_core::proc_tree::run_tokio_with_timeout(
+        &mut cmd,
+        timeout,
+        polymorph_core::proc_tree::OutputLimit::default(),
+    )
+    .await
+    .with_context(|| format!("renderdoc capture spawn {} {:?}", spec.cmd, exe))?;
+    if out.timed_out {
+        anyhow::bail!("renderdoc capture timed out after {timeout:?}");
+    }
+    let Some(status) = out.status else {
+        anyhow::bail!("renderdoc capture exited without status");
+    };
     if !status.success() {
         anyhow::bail!("renderdoc capture exited {status}");
     }
@@ -171,11 +182,19 @@ pub async fn thumb(
 ) -> anyhow::Result<()> {
     let mut cmd = spec.command();
     cmd.arg("thumb").arg("--out").arg(out).arg(rdc);
-    cmd.stdin(std::process::Stdio::null());
-    let status = tokio::time::timeout(CAPTURE_TIMEOUT, cmd.status())
-        .await
-        .with_context(|| format!("renderdoc thumb timed out on {}", rdc.display()))?
-        .with_context(|| "renderdoc thumb spawn failed")?;
+    let result = polymorph_core::proc_tree::run_tokio_with_timeout(
+        &mut cmd,
+        CAPTURE_TIMEOUT,
+        polymorph_core::proc_tree::OutputLimit::default(),
+    )
+    .await
+    .with_context(|| "renderdoc thumb spawn failed")?;
+    if result.timed_out {
+        anyhow::bail!("renderdoc thumb timed out on {}", rdc.display());
+    }
+    let Some(status) = result.status else {
+        anyhow::bail!("renderdoc thumb exited without status");
+    };
     if !status.success() {
         anyhow::bail!("renderdoc thumb exited {status}");
     }
@@ -200,54 +219,52 @@ pub const MAX_DRAW_EVENTS: usize = 2000;
 pub const MAX_SCRIPT_ECHO: usize = 32 * 1024;
 
 /// Resolve `qrenderdoc` from the enrolled `renderdoccmd`: sibling binary
-/// when `cmd` carries a parent dir, else `qrenderdoc` on PATH. Pure for
-/// unit tests (no probing — absence fails at spawn with the path named).
+/// when `cmd` carries a parent dir, else `qrenderdoc` on PATH.
 pub fn qrenderdoc_for_spec(spec: &RenderdocSpec) -> String {
     let cmd_path = Path::new(&spec.cmd);
+    let exe_name = if cfg!(windows) {
+        "qrenderdoc.exe"
+    } else {
+        "qrenderdoc"
+    };
     match cmd_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        Some(dir) => dir.join("qrenderdoc.exe").to_string_lossy().into_owned(),
+        Some(dir) => dir.join(exe_name).to_string_lossy().into_owned(),
         None => "qrenderdoc".to_string(),
     }
 }
 
-/// One headed query run: write `script` to a pid-scoped temp file
-/// (deleted after — installed-binary-safe), run `qrenderdoc --script`
-/// with `env` (+ RDOC_OUT pointing at a temp result file), parse the
-/// result file. The GUI exit code is unreliable — the FILE contract
-/// governs (`ok:true` wins even on odd exits; missing/unparseable
-/// files bail naming the exit).
+/// One headed query run: write `script` inside a secure `tempfile::tempdir()`,
+/// run `qrenderdoc --script` with scrubbed env, process-tree reaping, and
+/// `RDOC_OUT`, then parse the result file.
 pub async fn run_script(
     spec: &RenderdocSpec,
     script: &str,
     env: &[(String, String)],
 ) -> anyhow::Result<serde_json::Value> {
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "polymorph-rdoc-{}",
-        std::process::id() + seq as u32
-    ));
-    std::fs::create_dir_all(&dir).with_context(|| "renderdoc script scratch failed")?;
-    struct RemoveOnDrop(std::path::PathBuf);
-    impl Drop for RemoveOnDrop {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let _guard = RemoveOnDrop(dir.clone());
-    let script_path = dir.join("query.py");
-    let out_path = dir.join("out.json");
+    let dir = tempfile::tempdir().with_context(|| "renderdoc script scratch failed")?;
+    let script_path = dir.path().join("query.py");
+    let out_path = dir.path().join("out.json");
     std::fs::write(&script_path, script).with_context(|| "renderdoc script write failed")?;
     let mut cmd = tokio::process::Command::new(qrenderdoc_for_spec(spec));
+    polymorph_core::env_scrub::apply_default_tokio(&mut cmd);
     cmd.arg("--script").arg(&script_path);
     cmd.envs(env.iter().map(|(k, v)| (k, v)));
     cmd.env("RDOC_OUT", &out_path);
-    cmd.stdin(std::process::Stdio::null());
     cmd.kill_on_drop(true);
-    let status = tokio::time::timeout(SCRIPT_TIMEOUT, cmd.status())
-        .await
-        .with_context(|| "renderdoc script timed out (script must quit the UI)")?
-        .with_context(|| "renderdoc script spawn failed")?;
+    let out = polymorph_core::proc_tree::run_tokio_with_timeout(
+        &mut cmd,
+        SCRIPT_TIMEOUT,
+        polymorph_core::proc_tree::OutputLimit::default(),
+    )
+    .await
+    .with_context(|| "renderdoc script spawn failed")?;
+    if out.timed_out {
+        anyhow::bail!("renderdoc script timed out (script must quit the UI)");
+    }
+    let status = out
+        .status
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
     let text = std::fs::read_to_string(&out_path)
         .with_context(|| format!("renderdoc script wrote no result (exit {status})"))?;
     let value: serde_json::Value =
@@ -369,9 +386,14 @@ mod tests {
         let abs = RenderdocSpec {
             cmd: "C:/Program Files/RenderDoc/renderdoccmd.exe".to_string(),
         };
+        let expected_name = if cfg!(windows) {
+            "qrenderdoc.exe"
+        } else {
+            "qrenderdoc"
+        };
         assert_eq!(
             std::path::PathBuf::from(qrenderdoc_for_spec(&abs)),
-            std::path::Path::new("C:/Program Files/RenderDoc").join("qrenderdoc.exe")
+            std::path::Path::new("C:/Program Files/RenderDoc").join(expected_name)
         );
         let bare = RenderdocSpec {
             cmd: "renderdoccmd".to_string(),
