@@ -2098,6 +2098,7 @@ mod tests {
 
     #[test]
     fn malformed_untrusted_project_toml_is_hard_error() {
+        let _lock = lock_env();
         let user_dir = tempfile::tempdir().unwrap();
         let repo_dir = tempfile::tempdir().unwrap();
         let store_dir = tempfile::tempdir().unwrap();
@@ -2324,6 +2325,7 @@ deny = ["bash:git push"]
     #[test]
     fn untrusted_project_config_strips_all_7_rce_sinks_exfil_ledger_path_verify_timeout_and_zero_bounds(
     ) {
+        let _lock = lock_env();
         let dir = tempfile::tempdir().unwrap();
         let repo_dir = tempfile::tempdir().unwrap();
         let user_f = write_toml(
@@ -2563,6 +2565,7 @@ edit_format = "str_replace"
 
     #[test]
     fn trusted_repo_record_invalidated_by_single_byte_config_change() {
+        let _lock = lock_env();
         let dir = tempfile::tempdir().unwrap();
         let repo_dir = tempfile::tempdir().unwrap();
         let user_f = write_toml(&dir, "user.toml", "");
@@ -2642,6 +2645,7 @@ edit_format = "str_replace"
 
     #[test]
     fn remote_http_provider_rejected_unless_user_opt_in() {
+        let _lock = lock_env();
         // Direct URL checks.
         for ok_url in [
             "https://api.example.com/v1",
@@ -2963,6 +2967,7 @@ allow_insecure_http = true
 
     #[test]
     fn api_key_env_missing_fails_closed() {
+        let _lock = lock_env();
         let entry = ProviderEntry {
             id: "t".into(),
             api_key_env: Some("POLYMORPH_TEST_MISSING_KEY_XYZ".into()),
@@ -3339,6 +3344,7 @@ reviewer_tool_rounds = 2
 
     #[test]
     fn lsp_servers_parse_with_defaults() {
+        let _lock = lock_env();
         let dir = tempfile::tempdir().unwrap();
         let cfg_file = write_toml(
             &dir,
@@ -3521,6 +3527,7 @@ reviewer_tool_rounds = 2
 
     #[test]
     fn policy_ceiling_and_provider_override_revoke_insecure_http_and_sanitize_state() {
+        let _lock = lock_env();
         let dir = tempfile::tempdir().unwrap();
         let repo_dir = tempfile::tempdir().unwrap();
         let empty_proj = write_repo_config(repo_dir.path(), "");
@@ -3813,6 +3820,7 @@ allow_insecure_http = true
 
     #[test]
     fn config_sha256_reflects_project_permissions_allow_changes() {
+        let _lock = lock_env();
         let dir = tempfile::tempdir().unwrap();
         let repo_dir = tempfile::tempdir().unwrap();
         let user_f = write_toml(&dir, "user.toml", "[permissions]\nallow = [\"read\"]\n");
@@ -3841,6 +3849,7 @@ allow_insecure_http = true
 
     #[test]
     fn untrusted_project_config_clamps_bounds_and_rejects_bad_agent_types() {
+        let _lock = lock_env();
         let dir = tempfile::tempdir().unwrap();
         let repo_dir = tempfile::tempdir().unwrap();
         let user_f = write_toml(
