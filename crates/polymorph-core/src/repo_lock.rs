@@ -54,18 +54,17 @@ pub fn ensure_parent_dir_safely(parent: &Path) -> io::Result<()> {
 }
 
 fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
     }
-    false
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
 }
 
 fn reject_symlink(path: &Path, message: &str) -> io::Result<()> {
@@ -219,10 +218,13 @@ fn is_lock_contended(err: &io::Error) -> bool {
         }
     }
     #[cfg(windows)]
-    if err.raw_os_error() == Some(33) {
-        return true;
+    {
+        err.raw_os_error() == Some(33)
     }
-    false
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 #[cfg(test)]

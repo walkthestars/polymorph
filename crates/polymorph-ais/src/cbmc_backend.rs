@@ -3962,16 +3962,16 @@ fn host_system_include_dirs() -> Vec<PathBuf> {
     static CACHE: OnceLock<Vec<PathBuf>> = OnceLock::new();
     CACHE
         .get_or_init(|| {
-            let mut dirs = Vec::new();
-            let mut seen = BTreeSet::new();
-            let mut push_dir = |p: PathBuf| {
+            fn push_dir(dirs: &mut Vec<PathBuf>, seen: &mut BTreeSet<String>, p: PathBuf) {
                 if !p.as_os_str().is_empty() && p.is_dir() {
                     let key = p.to_string_lossy().into_owned();
                     if seen.insert(key) {
                         dirs.push(p);
                     }
                 }
-            };
+            }
+            let mut dirs = Vec::new();
+            let mut seen = BTreeSet::new();
             let cwd = std::env::temp_dir();
             for cc in ["cc", "gcc", "clang"] {
                 let Some(compiler) = solver::which(cc) else {
@@ -4005,7 +4005,7 @@ fn host_system_include_dirs() -> Vec<PathBuf> {
                         let cleaned = trimmed
                             .strip_suffix(" (framework directory)")
                             .unwrap_or(trimmed);
-                        push_dir(PathBuf::from(cleaned));
+                        push_dir(&mut dirs, &mut seen, PathBuf::from(cleaned));
                     }
                 }
                 if !dirs.is_empty() {
@@ -4013,7 +4013,7 @@ fn host_system_include_dirs() -> Vec<PathBuf> {
                 }
             }
             for fallback in ["/usr/include", "/usr/local/include"] {
-                push_dir(PathBuf::from(fallback));
+                push_dir(&mut dirs, &mut seen, PathBuf::from(fallback));
             }
             dirs
         })
