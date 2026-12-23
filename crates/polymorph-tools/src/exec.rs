@@ -225,32 +225,37 @@ async fn run_captured(
 }
 
 #[cfg(unix)]
+fn unix_child_exited_nowait(pid: u32) -> std::io::Result<bool> {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+        )
+    };
+    if rc == 0 {
+        let si_pid = unsafe { info.si_pid() };
+        return Ok(si_pid != 0);
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::ECHILD) {
+        return Ok(true);
+    }
+    if err.raw_os_error() == Some(libc::EINTR) {
+        return Ok(false);
+    }
+    Err(err)
+}
+
+#[cfg(unix)]
 async fn wait_unix_exit_nowait(pid: u32) -> std::io::Result<()> {
     let mut poll = Duration::from_millis(1);
     let max_poll = Duration::from_millis(10);
     loop {
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        let rc = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                pid as libc::id_t,
-                &mut info,
-                libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
-            )
-        };
-        if rc == 0 {
-            let si_pid = unsafe { info.si_pid() };
-            if si_pid != 0 {
-                return Ok(());
-            }
-        } else {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::ECHILD) {
-                return Ok(());
-            }
-            if err.raw_os_error() != Some(libc::EINTR) {
-                return Err(err);
-            }
+        if unix_child_exited_nowait(pid)? {
+            return Ok(());
         }
         tokio::time::sleep(poll).await;
         poll = (poll * 2).min(max_poll);
